@@ -10,7 +10,7 @@ func run() throws {
     guard ports.count == args.count - 6 else { throw "Invalid relay ports" }
     let workload = try Workload(path: args[1], schedule: args[5])
     let live = args[5] == "live" ? Live(input: args[1], output: args[2], latency: latency) : nil
-    let stream = Stream(workload: workload, live: live, latency: latency, experimental: args[4] == "experimental")
+    let stream = Stream(workload: workload, live: live, latency: latency, mode: args[4])
     let receiver = Receiver()
     defer { receiver.stop() }
     try receiver.start(latency: latency)

@@ -33,6 +33,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private var remoteConnections: [RemoteConnection] = []
     private var localListener: LocalListener?
     private weak let delegate: (any SrtlaDelegate)?
+    private let preferResponsiveLinks: Bool
     private let passThrough: Bool
     private var connectTimer = SimpleTimer(queue: srtlaClientQueue)
     private var state: State = .idle {
@@ -64,9 +65,11 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         networkInterfaceNames: [SettingsNetworkInterfaceName],
         connectionPriorities: SettingsStreamSrtConnectionPriorities,
         srtImplementation: SettingsStreamSrtImplementation,
-        srtlaImplementation: SettingsStreamSrtlaImplementation
+        srtlaImplementation: SettingsStreamSrtlaImplementation,
+        preferResponsiveLinks: Bool = false
     ) {
         self.delegate = delegate
+        self.preferResponsiveLinks = preferResponsiveLinks
         self.passThrough = passThrough
         self.mpegtsPacketsPerPacket = mpegtsPacketsPerPacket
         self.packetPadding = packetPadding
@@ -352,6 +355,9 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     }
 
     private func startRemote(connection: RemoteConnection, host: NWEndpoint.Host, port: NWEndpoint.Port) {
+        if preferResponsiveLinks, !passThrough {
+            connection.health = SrtlaLinkHealth(now: .now)
+        }
         connection.delegate = self
         connection.start(host: host, port: port)
     }
@@ -423,14 +429,25 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private func selectRemoteConnection() -> RemoteConnection? {
         var selectedConnection: RemoteConnection?
         var selectedScore = -1
+        var fallback: RemoteConnection?
+        var fallbackScore = -1
         for connection in remoteConnections {
             let score = connection.score()
-            if score > selectedScore {
+            guard score >= 0 else {
+                continue
+            }
+            if connection.health?.isStalled(now: .now, rtt: connection.rtt) == true {
+                connection.probeStalledLink()
+                if score > fallbackScore {
+                    fallback = connection
+                    fallbackScore = score
+                }
+            } else if score > selectedScore {
                 selectedConnection = connection
                 selectedScore = score
             }
         }
-        return selectedConnection
+        return selectedConnection ?? fallback
     }
 }
 

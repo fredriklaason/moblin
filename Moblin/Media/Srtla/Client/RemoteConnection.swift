@@ -36,7 +36,39 @@ protocol RemoteConnectionDelegate: AnyObject {
     func remoteConnectionOnMoblinkReconnect(connection: RemoteConnection)
 }
 
+struct SrtlaLinkHealth {
+    private var lastConfirmation: ContinuousClock.Instant
+    private var losses = 0
+    private var lastProbe: ContinuousClock.Instant?
+
+    init(now: ContinuousClock.Instant) {
+        lastConfirmation = now
+    }
+
+    mutating func confirm(now: ContinuousClock.Instant) {
+        lastConfirmation = now
+        losses = 0
+    }
+
+    mutating func recordLoss() {
+        losses += 1
+    }
+
+    mutating func shouldProbe(now: ContinuousClock.Instant) -> Bool {
+        if let lastProbe, lastProbe.duration(to: now) < .milliseconds(100) {
+            return false
+        }
+        lastProbe = now
+        return true
+    }
+
+    func isStalled(now: ContinuousClock.Instant, rtt: Int) -> Bool {
+        losses >= 10 && lastConfirmation.duration(to: now) >= .milliseconds(max(100, 2 * rtt))
+    }
+}
+
 class RemoteConnection: @unchecked Sendable {
+    var health: SrtlaLinkHealth?
     var type: NWInterface.InterfaceType?
     private var connection: NWConnection? {
         didSet {
@@ -191,6 +223,12 @@ class RemoteConnection: @unchecked Sendable {
         }
     }
 
+    func probeStalledLink() {
+        if health?.shouldProbe(now: .now) == true {
+            sendSrtlaKeepalive()
+        }
+    }
+
     func probe() {
         groupId = Data.random(length: 256)
         sendSrtlaReg2()
@@ -200,8 +238,7 @@ class RemoteConnection: @unchecked Sendable {
         self.groupId = groupId
         hasFullGroupId = true
         if state == .shouldSendRegisterRequest {
-            sendSrtlaReg2()
-            state = .waitForRegisterResponse
+            startRegistration()
         }
     }
 
@@ -221,6 +258,7 @@ class RemoteConnection: @unchecked Sendable {
         if packetsInFlight.remove(sn) == nil {
             return
         }
+        health?.recordLoss()
         windowSize = max(windowSize - windowDecrement, windowMinimum * windowMultiply)
     }
 
@@ -282,8 +320,7 @@ class RemoteConnection: @unchecked Sendable {
                 self.state = .registered
                 connectTimer.stop()
             } else if self.state == .shouldSendRegisterRequest || hasFullGroupId {
-                sendSrtlaReg2()
-                self.state = .waitForRegisterResponse
+                startRegistration()
             } else {
                 self.state = .shouldSendRegisterRequest
             }
@@ -365,6 +402,19 @@ class RemoteConnection: @unchecked Sendable {
         dataPacketsToSend.removeAll()
     }
 
+    private func startRegistration() {
+        sendSrtlaReg2()
+        state = .waitForRegisterResponse
+        if health != nil {
+            keepaliveTimer.startPeriodic(interval: 0.5) { [weak self] in
+                guard let self, self.state == .waitForRegisterResponse else {
+                    return
+                }
+                self.sendSrtlaReg2()
+            }
+        }
+    }
+
     private func sendSrtlaReg2() {
         logger.debug("srtla: \(typeString): Sending reg 2 (register connection)")
         var packet = createSrtlaPacket(type: .reg2, length: srtControlTypeSize + groupId.count)
@@ -401,14 +451,16 @@ class RemoteConnection: @unchecked Sendable {
         guard packet.count >= 10 else {
             return
         }
+        health?.confirm(now: .now)
         let sendTime = packet.getInt64Be(offset: srtControlTypeSize)
         rtt = Int((getKeepAliveTime() - sendTime).clamped(to: 0 ... 10000))
     }
 
     private func handleSrtlaAck(packet: Data) {
-        guard (packet.count % 4) == 0 else {
+        guard packet.count >= 8, (packet.count % 4) == 0 else {
             return
         }
+        health?.confirm(now: .now)
         for offset in stride(from: 4, to: packet.count, by: 4) {
             delegate?.remoteConnectionOnSrtlaAck(sn: packet.getUInt32Be(offset: offset))
         }
@@ -437,6 +489,7 @@ class RemoteConnection: @unchecked Sendable {
             return
         }
         state = .registered
+        health?.confirm(now: .now)
         delegate?.remoteConnectionOnRegistered()
         connectTimer.stop()
         keepaliveTimer.startPeriodic(interval: 1) {

@@ -379,7 +379,7 @@ def main():
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--latency", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--mode", choices=["classic", "experimental"], default="classic")
+    parser.add_argument("--mode", choices=["classic", "experimental", "failover"], default="classic")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")

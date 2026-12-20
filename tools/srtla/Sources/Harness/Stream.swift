@@ -3,6 +3,7 @@ import Network
 
 final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     private let sender: SrtSender
+    private let failover: Bool
     private let implementation: SettingsStreamSrtlaImplementation
     private let workload: Workload
     private let live: Live?
@@ -19,14 +20,15 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     private lazy var client = SrtlaClient(
         delegate: self, passThrough: false, mpegtsPacketsPerPacket: 7, packetPadding: false,
         networkInterfaceNames: [], connectionPriorities: .init(), srtImplementation: .moblin,
-        srtlaImplementation: implementation
+        srtlaImplementation: implementation, preferResponsiveLinks: failover
     )
 
-    init(workload: Workload, live: Live?, latency: UInt16, experimental: Bool) {
+    init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
         self.workload = workload
         self.live = live
         times = workload.times
-        implementation = experimental ? .experimental : .classic
+        failover = mode == "failover"
+        implementation = mode == "experimental" ? .experimental : .classic
         sender = SrtSender(streamId: nil, latency: latency, experimental: false)
         sender.delegate = self
     }

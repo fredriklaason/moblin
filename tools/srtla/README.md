@@ -289,6 +289,47 @@ decode errors, wrong frame count or detected silence of at least 100 ms
 below −45 dB. Street tests also check audio timestamp continuity. These are
 initial local regression thresholds. Build and transport errors always fail.
 
+## Testing one-way uplink failures
+
+The modeled [uplink route](routes/uplink.csv) blocks Wi-Fi for three seconds,
+then 5G for three seconds, then Wi-Fi again. Both return paths remain open.
+This matters because a broadcast SRT ACK can arrive over a link whose
+upstream is completely unusable. Replay the same pre-encoded walking clip
+and compare both policies.
+
+```sh
+./tools/srtla/field.py --video greenwich
+for run in 1 2 3; do
+    for mode in classic failover; do
+        ./tools/srtla/harness.py --mode "$mode" --trace tools/srtla/routes/uplink.csv \
+            --video tools/srtla/.build/field/greenwich.webm --seconds 21 --video-kbps 4500 \
+            --receiver patched --out "tools/srtla/report/uplink/$mode-$run"
+    done
+done
+```
+
+Compare source_sha256 and the saved trace bytes before interpreting results.
+Check missing messages, retransmissions, blackout counts and usable A/V
+together. The per-link recovery delay measures time to first forwarded media
+after the link reopens. It can increase even when viewer playback improves.
+Repeat with `--receiver belabox-patched` to change the bonding receiver, or
+use `--only commute` instead of `--trace ...` to exercise three links.
+
+`--mode failover` is a harness-only opt-in for the sender. It keeps classic
+SRT ACK processing. A link is deprioritized after ten NAKs for outstanding
+sends since its last confirmation, once at least 100 ms and twice its measured
+RTT have elapsed. Only a link's own SRTLA ACK, echoed keepalive or successful
+registration confirms it. If all eligible links stall, the original score
+still selects a path. While routing, stalled links get an extra keepalive at
+most every 100 ms. Pending registrations retry every 500 ms until confirmed
+or timed out. These thresholds are experimental. A weak return path can
+delay confirmation even with a usable uplink.
+
+The local Moblin receiver checks for expired connections every three seconds
+as in the app. A long outage can therefore require a relay restart and group
+registration. Results collected before this cleanup was enabled can
+underestimate rejoin time.
+
 ## Short regression suite
 
 ```sh
