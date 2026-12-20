@@ -45,6 +45,10 @@ def recover(args, profiles, report, lines, transport):
         try:
             result = transport(args, "trace", profiles, None, folder)
             event.update(status="drained", sent=result["sent"], received=result["received"])
+            for key in ("arrival_bytes_per_second", "sender_retransmits", "repair_requests",
+                        "sender_drops", "max_gap_ms", "p95_ms"):
+                if key in result:
+                    event[key] = result[key]
         except Disconnect as exc:
             event.update(status="disconnected", reason=str(exc))
             if hasattr(exc, "path"):
@@ -100,6 +104,13 @@ def measure(folder, epoch, event):
         with log.open() as file:
             for row in csv.DictReader(file):
                 arrivals[int(row["frame"])] = round(int(row["uptime_ns"]) / 1e9 - epoch, 4)
+    rates = folder / "bitrate.csv"
+    if rates.exists():
+        with rates.open() as file:
+            rows = list(csv.DictReader(file))
+        if rows:
+            event.update(first_encoded_frame=int(rows[0]["frame"]), encoded_frames=len(rows),
+                         encoded_ts_kbps=round(0.24 * sum(int(row["ts_bytes"]) for row in rows) / len(rows), 1))
     if not arrivals:
         return {}
     event.update(first_frame=min(arrivals), first_delivery_s=min(arrivals.values()),
@@ -108,7 +119,9 @@ def measure(folder, epoch, event):
     received = pictures(folder / "received.ts")
     audio = audible(folder / "received.ts")
     good = {i: t for i, t in arrivals.items() if i in audio and i in sent and sent[i] == received.get(i)}
-    event["verified_frames"] = len(good)
+    event.update(verified_frames=len(good), arrived_frames=len(arrivals),
+                 video_mismatch_frames=sum(i in sent and received.get(i) != sent[i] for i in arrivals),
+                 missing_tone_frames=sum(i not in audio for i in arrivals))
     event["first_verified_s"] = sustained(good, 0, float("inf"))
     return good
 
@@ -135,6 +148,48 @@ def verified_timeline(sessions, seconds):
     return dict(verified_s=round(len(ticks) / 30, 3), longest_unverified_s=round(longest / 30, 3))
 
 
+def rebind_windows(attempts, sessions, seconds):
+    groups = []
+    for attempt in attempts:
+        for event in attempt.get("rebind", []):
+            t = event["second"]
+            if not groups or t - groups[-1]["last_s"] >= 1:
+                groups.append(dict(start_s=t, links=[]))
+            group = groups[-1]
+            group["last_s"] = t
+            group["links"].append(event["link"])
+    for i, group in enumerate(groups):
+        start = group["last_s"]
+        end = groups[i + 1]["start_s"] if i + 1 < len(groups) else seconds
+        back = next((t for frames in sessions if (t := sustained(frames, start, end)) is not None), None)
+        group.update(av_s=back, delay_s=round(back - start, 3) if back is not None else None)
+    return groups
+
+
+def media_interruptions(sessions, first, seconds):
+    end = seconds * 30
+    gaps = []
+    cursor = first
+    for frames in sessions:
+        for frame in sorted(frames):
+            if frame < cursor or frame >= end:
+                continue
+            if frame > cursor:
+                gaps.append([cursor, frame])
+            cursor = frame + 1
+    if cursor < end:
+        gaps.append([cursor, end])
+    episodes = []
+    for start, stop in gaps:
+        if not episodes or start - episodes[-1]["end_frame"] >= 30:
+            episodes.append(dict(start_frame=start, missing_frames=0))
+        episode = episodes[-1]
+        episode["end_frame"] = stop
+        episode["missing_frames"] += stop - start
+        episode["span_s"] = round((stop - episode["start_frame"]) / 30, 3)
+    return episodes
+
+
 def finish(args, profiles, report, lines):
     sessions = []
     attempts = report["attempts"]
@@ -151,6 +206,20 @@ def finish(args, profiles, report, lines):
     report.update(verified_timeline(sessions, args.seconds))
     lines.append(f"- Verified {report['verified_s']} s of A/V. Longest unverified interval "
                  f"{report['longest_unverified_s']} s including initial connection.")
+    first = next((a["first_encoded_frame"] for a in attempts if "first_encoded_frame" in a), None)
+    if first is not None:
+        episodes = media_interruptions(sessions, first, args.seconds)
+        missing = sum(e["missing_frames"] for e in episodes)
+        report.update(startup_s=round(first / 30, 3), interruptions=episodes,
+                      post_start_unverified_s=round(missing / 30, 3))
+        lines.append(f"- First encode at {report['startup_s']} s. Missing or damaged A/V after encoding began "
+                     f"totaled {report['post_start_unverified_s']} s.")
+    changes = rebind_windows(attempts, sessions, args.seconds)
+    report["rebind_recoveries"] = changes
+    for change in changes:
+        delay = change["delay_s"]
+        lines.append(f"- Address change through {change['last_s']} s. " +
+                     (f"Fresh verified A/V after {delay} s." if delay is not None else "No verified return."))
     windows = blackouts(profiles)
     events = []
     for i, (down, up) in enumerate(windows):
@@ -170,7 +239,7 @@ def finish(args, profiles, report, lines):
     if not exercised:
         lines.append("- Requested setup loss or group expiry did not occur.")
     recovered = bool(exercised and attempts and attempts[-1]["status"] == "drained" and tail is not None
-                     and all(e["av_s"] is not None for e in events))
+                     and all(e["av_s"] is not None for e in events + changes))
     report.update(recoveries=events, recovered=recovered)
     policy = "receiver probes" if report.get("smart_reconnect") else f"retry delay {report['retry_delay']} s"
     lines.append(f"- Recovery check {'PASS' if recovered else 'FAIL'}, {policy}")

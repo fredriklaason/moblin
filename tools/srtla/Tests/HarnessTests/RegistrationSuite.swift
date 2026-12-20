@@ -3,6 +3,42 @@ import Testing
 
 struct RegistrationSuite {
     @Test
+    func rapidRefreshNeedsPendingTrafficOnLongPaths() {
+        let policy = SrtlaAdaptiveRegistrationRefresh(rapid: true)
+        #expect(policy.silence(rtt: 375, pending: true) == .milliseconds(100))
+        #expect(policy.silence(rtt: 375, pending: false) == .milliseconds(1750))
+        #expect(policy.silence(rtt: 40, pending: true) == .milliseconds(250))
+        #expect(policy.silence(rtt: 0, pending: true) == .milliseconds(250))
+    }
+
+    @Test
+    func rapidRefreshBacksOffAndLimitsProbesEvenAfterAReply() {
+        let start = ContinuousClock.now
+        var policy = SrtlaAdaptiveRegistrationRefresh(rapid: true)
+        func probe(_ ms: Int, received: Int = 0) -> Bool {
+            policy.shouldSend(now: start + .milliseconds(ms), received: start + .milliseconds(received),
+                              rtt: 300, pending: true)
+        }
+        #expect(!probe(99))
+        #expect(probe(100))
+        #expect(!probe(499))
+        #expect(probe(500))
+        #expect(!probe(1299))
+        #expect(probe(1300))
+        #expect(!probe(1500, received: 1350))
+        #expect(probe(2100, received: 1350))
+    }
+
+    @Test
+    func handshakeCalibrationIsBoundedAndNeverHidesHigherRtt() {
+        #expect(HandshakeRtt.sample(reported: 100, handshakeMs: 440, tick: 2) == 220)
+        #expect(HandshakeRtt.sample(reported: 100, handshakeMs: 900, tick: 5) == 250)
+        #expect(HandshakeRtt.sample(reported: 310, handshakeMs: 440, tick: 3) == 310)
+        #expect(HandshakeRtt.sample(reported: 100, handshakeMs: 440, tick: 6) == 100)
+        #expect(HandshakeRtt.sample(reported: 50, handshakeMs: 120, tick: 1) == 50)
+    }
+
+    @Test
     func onlyAnOutstandingRegistrationCanInvalidateThePath() {
         var status = SrtlaRegistrationStatus()
         let unsolicited = status.reject()

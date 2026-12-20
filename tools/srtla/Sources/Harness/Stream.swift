@@ -25,7 +25,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         preferAlternateRetransmissions: ["retry", "repair", "guarded"].contains(mode),
         refreshRegistration: ProcessInfo.processInfo.environment["HARNESS_REFRESH"] == "1",
         recoverGroup: ProcessInfo.processInfo.environment["HARNESS_GROUP"] == "1",
-        adaptiveRegistration: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_REG"] == "1"
+        adaptiveRegistration: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_REG"] == "1",
+        rapidRegistration: ProcessInfo.processInfo.environment["HARNESS_RAPID_REG"] == "1"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
@@ -43,6 +44,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func run(ports: [UInt16]) {
         let timeout: Double = ProcessInfo.processInfo.environment["HARNESS_RECOVERY"] == "1" ? 6 : 5
+        if ProcessInfo.processInfo.environment["HARNESS_RESUME_REPAIR"] == "1" {
+            client.onRegistrationRefresh = { [weak self] in self?.sender.repairAfterRegistration(now: .now) }
+        }
         client.start(uri: "srtla://127.0.0.1:\(ports[0])", timeout: timeout, dnsLookupStrategy: .system)
         for port in ports {
             let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .init(rawValue: port)!)
@@ -52,7 +56,12 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         }
     }
 
-    func srtlaReady(port _: UInt16) { sender.start() }
+    private var handshakeStart = ContinuousClock.now
+
+    func srtlaReady(port _: UInt16) {
+        handshakeStart = .now
+        sender.start()
+    }
     func srtlaReceivedPacket(packet: Data) { sender.input(packet: packet) }
     func srtSenderOutput(packet: Data) {
         if initialSequence == nil, !isSrtDataPacket(packet: packet), getSrtControlPacketType(packet: packet) == 0 {
@@ -91,7 +100,7 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func srtSenderConnected() {
         start = .now()
-        live?.start(client: client, stream: self)
+        live?.start(client: client, stream: self, handshakeMs: Double(handshakeStart.duration(to: .now).milliseconds))
         timer.startPeriodic(interval: 0.004) { self.tick() }
     }
 

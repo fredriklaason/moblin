@@ -10,6 +10,13 @@ from rebind import Event, Rebinder, classify, parse, registrations, unavailable
 
 
 def local_ipv4():
+    try:
+        addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        addresses = []
+    for address in addresses:
+        if not address.startswith(("127.", "0.")) and not unavailable([Event(0, "a", address)]):
+            return address
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         try:
             probe.connect(("192.0.2.1", 9))
@@ -159,7 +166,7 @@ class RebinderTests(unittest.TestCase):
     def test_on_host_ipv4_source_reaches_loopback_receiver(self):
         address = local_ipv4()
         if address is None or unavailable([Event(0, "a", address)]):
-            self.skipTest("No bindable non-loopback IPv4 address on this host")
+            self.skipTest("No non-loopback IPv4 address can receive local UDP replies")
         rebinder = self.make([Event(0, "a", address)])
         rebinder.tick(self.clock.now)
         rebinder.send(0, b"\x92\x01")

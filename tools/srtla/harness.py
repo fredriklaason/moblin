@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
-ABR_MODES = ("fight", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
+ABR_MODES = ("fight", "calibrated", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
 MODES = ("classic", "experimental", "failover", "retry", "repair", "guarded")
 
 
@@ -399,6 +399,8 @@ def transport(args, scenario, profiles, counts, folder):
         env = dict(os.environ, HARNESS_BELABOX=str(int(args.receiver.startswith("belabox"))))
         env["HARNESS_HANDSHAKE"] = str(int(args.retry_handshake))
         env["HARNESS_GROUP"] = str(int(args.recover_group))
+        env["HARNESS_RESUME_REPAIR"] = str(int(args.resume_repair))
+        env["HARNESS_RAPID_REG"] = str(int(args.rapid_registration))
         env["HARNESS_ADAPTIVE_REG"] = str(int(args.adaptive_registration))
         env["HARNESS_REFRESH"] = str(int(args.refresh_registration))
         env["HARNESS_PACKETS"] = str(int(args.packets))
@@ -517,6 +519,8 @@ def main():
     choice.add_argument("--trace", type=Path)
     choice.add_argument("--soak", action="store_true")
     registration = parser.add_mutually_exclusive_group()
+    parser.add_argument("--resume-repair", action="store_true")
+    registration.add_argument("--rapid-registration", action="store_true")
     registration.add_argument("--adaptive-registration", action="store_true")
     parser.add_argument("--retry-handshake", action="store_true")
     parser.add_argument("--recover-group", action="store_true")
@@ -546,7 +550,9 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
-    if args.recover_group and not args.refresh_registration:
+    if args.resume_repair and not args.rapid_registration:
+        parser.error("--resume-repair needs --rapid-registration")
+    if args.recover_group and not (args.refresh_registration or args.rapid_registration):
         args.adaptive_registration = True
     if (args.smart_reconnect or args.expire_group is not None) and not (
             args.reconnect and args.receiver.startswith("belabox")):
@@ -647,7 +653,8 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(retry_handshake=args.retry_handshake, adaptive_registration=args.adaptive_registration,
+    report = dict(resume_repair=args.resume_repair, rapid_registration=args.rapid_registration,
+                  retry_handshake=args.retry_handshake, adaptive_registration=args.adaptive_registration,
                   recover_group=args.recover_group, smart_reconnect=args.smart_reconnect,
                   expire_group=args.expire_group, expire_link=args.expire_link, drop_setup=args.drop_setup,
                   refresh_registration=args.refresh_registration, abr=args.abr, receiver=args.receiver, seconds=args.seconds, latency_ms=args.latency, seed=args.seed, mode=args.mode,

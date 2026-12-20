@@ -92,6 +92,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private let refreshRegistration: Bool
     private let recoverGroup: Bool
     private let adaptiveRegistration: Bool
+    private let rapidRegistration: Bool
+    var onRegistrationRefresh: (() -> Void)?
     private var groupExpiry = SrtlaGroupExpiry<ObjectIdentifier>()
     private var registrationRetry = SrtlaGroupCreationRetry(maximumAttempts: 1, initialDelay: 1)
     private var registrationTimer = SimpleTimer(queue: srtlaClientQueue)
@@ -138,12 +140,14 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         preferAlternateRetransmissions: Bool = false,
         refreshRegistration: Bool = false,
         recoverGroup: Bool = false,
-        adaptiveRegistration: Bool = false
+        adaptiveRegistration: Bool = false,
+        rapidRegistration: Bool = false
     ) {
         self.delegate = delegate
         self.refreshRegistration = refreshRegistration && !passThrough
         self.recoverGroup = recoverGroup && !passThrough
-        self.adaptiveRegistration = adaptiveRegistration && !passThrough
+        self.adaptiveRegistration = (adaptiveRegistration || rapidRegistration) && !passThrough
+        self.rapidRegistration = rapidRegistration && !passThrough
         self.preferResponsiveLinks = preferResponsiveLinks
         self.preferAlternateRetransmissions = preferAlternateRetransmissions && !passThrough
         self.passThrough = passThrough
@@ -333,7 +337,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         let connection = if lostPaths != nil, isSrtRetransmittedDataPacket(packet: packet) {
             selectRetransmissionConnection(sn: getSrtSequenceNumber(packet: packet))
         } else {
-            selectRemoteConnection()
+            selectRemoteConnection(preferConfirmed: onRegistrationRefresh != nil && isSrtRetransmittedDataPacket(packet: packet))
         }
         guard let connection else {
             return
@@ -446,6 +450,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         }
         connection.refreshRegistration = refreshRegistration
         connection.adaptiveRegistration = adaptiveRegistration
+        connection.rapidRegistration = rapidRegistration
         connection.delegate = self
         connection.start(host: host, port: port)
     }
@@ -577,7 +582,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         onDisconnected(message: srtlaGroupExpiredMessage)
     }
 
-    private func selectRemoteConnection() -> RemoteConnection? {
+    private func selectRemoteConnection(preferConfirmed: Bool = false) -> RemoteConnection? {
         var selectedConnection: RemoteConnection?
         var selectedScore = -1
         var fallback: RemoteConnection?
@@ -587,7 +592,9 @@ class SrtlaClient: NSObject, @unchecked Sendable {
             guard score >= 0 else {
                 continue
             }
-            if connection.health?.isStalled(now: .now, rtt: connection.rtt) == true {
+            if (preferConfirmed && connection.awaitingRegistration) ||
+                connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
+            {
                 connection.probeStalledLink()
                 if score > fallbackScore {
                     fallback = connection
@@ -605,7 +612,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         let lostPath = lostPaths?.lostPath(sn: sn)
         return selectSrtlaRetransmissionPath(links: remoteConnections) { connection in
             let score = connection.score()
-            let stalled = score >= 0 && connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
+            let stalled = score >= 0 && (connection.health?.isStalled(now: .now, rtt: connection.rtt) == true ||
+                (onRegistrationRefresh != nil && connection.awaitingRegistration))
             if stalled {
                 connection.probeStalledLink()
             }
@@ -676,6 +684,9 @@ extension SrtlaClient: RemoteConnectionDelegate {
     }
 
     func remoteConnectionOnRegistered() {
+        if state == .running {
+            onRegistrationRefresh?()
+        }
         if recoverGroup {
             groupExpiry.confirm()
         }

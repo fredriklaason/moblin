@@ -6,10 +6,40 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from radio import Sample, read_trace
-from reconnect import Disconnect, blackouts, recover, sustained, verified_timeline
+from reconnect import Disconnect, blackouts, media_interruptions, rebind_windows, recover, sustained, verified_timeline
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_rebind_groups_simultaneous_and_overlapping_changes(self):
+        changes = [dict(second=t, link=link) for t, link in [(3, "wifi"), (3, "a"), (3.4, "b"), (7, "a")]]
+        frames = {i: i / 30 + 1 for i in range(120, 330)}
+        a, b = rebind_windows([dict(rebind=changes)], [frames], 11)
+        self.assertEqual(a["links"], ["wifi", "a", "b"])
+        self.assertEqual(a["delay_s"], 1.6)
+        self.assertEqual(b["delay_s"], 1)
+
+    def test_later_success_does_not_hide_unrecovered_rebind(self):
+        changes = [dict(second=t, link="a") for t in (3, 5)]
+        frames = {i: i / 30 + 1 for i in range(140, 240)}
+        a, b = rebind_windows([dict(rebind=changes)], [frames], 8)
+        self.assertIsNone(a["av_s"])
+        self.assertEqual(b["av_s"], 6)
+
+    def test_rebind_requires_one_stable_session(self):
+        frames = {i: i / 30 + 1 for i in range(90, 110)}
+        resumed = {i: i / 30 + 1 for i in range(110, 125)}
+        event, = rebind_windows([dict(rebind=[dict(second=3, link="a")]), {}], [frames, resumed], 5)
+        self.assertIsNone(event["av_s"])
+
+    def test_media_damage_excludes_startup_and_bridges_isolated_good_frames(self):
+        frames = dict.fromkeys([*range(35, 40), 45, *range(60, 90)])
+        episodes = media_interruptions([frames], 35, 4)
+        self.assertEqual(episodes, [
+            dict(start_frame=40, end_frame=60, span_s=0.667, missing_frames=19),
+            dict(start_frame=90, end_frame=120, span_s=1, missing_frames=30),
+        ])
+        self.assertEqual(media_interruptions([{}], 0, 4)[0]["missing_frames"], 120)
+
     def test_dead_zone_is_intersection_of_all_uplink_outages(self):
         path = Path(__file__).parent / "routes/dead-zone.csv"
         self.assertEqual(blackouts(read_trace(path, 30)), [(5.37, 17.4)])

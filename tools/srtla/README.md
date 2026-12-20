@@ -572,6 +572,79 @@ Use separate output directories and the same `--reference` for comparisons.
   `recovery.json`. This policy runs in the harness only. A successful
   probe establishes control connectivity and says little about capacity.
 
+### High-latency recovery
+
+The 14-second synthetic traces in this section exercise two distinct
+failure patterns. Use the same lossless reference and seed for each pair.
+For example, run the following from the repository root on a Mac with a
+local IPv4 address on en0. Change the interface if needed.
+
+```sh
+cd tools/srtla
+ip=$(ipconfig getifaddr en0)
+changes="3:wifi,3:5g-a@$ip,3:5g-b,9:wifi,9:5g-a@127.0.0.1,9:5g-b"
+./harness.py --trace routes/latency-high.csv --seconds 14 --reconnect \
+    --receiver belabox-patched --mode classic --latency 1000 --abr fixed \
+    --video-kbps 4500 --adaptive-registration --rebind "$changes" --seed 7 \
+    --out /tmp/latency-control
+./harness.py --trace routes/latency-high.csv --seconds 14 --reconnect \
+    --receiver belabox-patched --mode classic --latency 1000 --abr fixed \
+    --reference /tmp/latency-control/reference.mkv --video-kbps 4500 \
+    --rapid-registration --rebind "$changes" --seed 7 --out /tmp/latency-rapid
+```
+
+- `latency-high.csv` has 210, 285 and 375 ms round trips and 30–55 ms
+  jitter. The two simultaneous changes also exercise BELABOX's eight
+  connections per group when stale mappings still occupy slots.
+  Try seeds 7, 38 and 107. For a second set, change the target to 1500,
+  move the changes to 3.6 and 8.35 seconds and try seeds 23, 71 and 131.
+- `latency-mixed.csv` combines Wi-Fi loss, cellular degradation and
+  staggered recovery. Use `--mode retry` with both policies and
+  `--rebind "3.35:5g-a@$ip,3.8:5g-b,7.1:wifi,9.3:5g-b,10.7:5g-a@127.0.0.1"`.
+  Try seeds 14, 67 and 95. Retain the same mode for each pair to isolate
+  the effect of registration timing.
+
+`--rapid-registration` uses adaptive registration with a shorter wait for
+active links. When the measured link RTT reaches 125 ms and packets are
+outstanding, 100 ms without feedback can trigger a registration. Replies
+can arrive in quick succession even on a long path. To bound control
+traffic, probes are separated by at least the greater of 300 ms and RTT
+plus 100 ms, with exponential backoff on continued silence. Healthy but
+jittery links may send extra registrations. Compare join counts in
+`attempt-N/setup.csv`.
+
+Add `--resume-repair` to test replay on registration confirmation after
+at least 180 ms of SRT silence. It gives retransmissions preference for
+confirmed links and queues previously unretried packets at least one RTT
+old that have an estimated half RTT plus 30 ms left before playout. It
+runs at most once per second and stops adding packets when the retransmit
+queue reaches 128. This can consume scarce uplink capacity.
+
+For adaptive encoding, compare `--abr fight` and `--abr calibrated`.
+The harness uses the same Fight controller and cadence. For its first
+five updates when the two-step SRT handshake took at least 300 ms,
+calibrated mode uses half the handshake time, capped at 250 ms, as a
+lower bound on the RTT sample. A handshake retry can inflate this estimate.
+Keep a fixed-rate comparison to distinguish transport gains from reduced
+offered load.
+
+In `recovery.json`, `startup_s` is the first encoded source frame's time.
+`post_start_unverified_s` counts missing or unverified source time from
+there to the end, including any reconnects. `interruptions` merges gaps
+separated by less than 30 good frames. Each span includes short good
+islands while its missing frame count excludes them. End frames are
+exclusive. A frame may fail both video and audio checks. Per-attempt
+`encoded_ts_kbps` includes the multiplexed audio and container overhead.
+`arrival_bytes_per_second` uses one-second buckets from first delivery.
+
+The recovery check also requires a fresh verified second after each group
+of fired address changes, before the next group. Changes scheduled less
+than a second apart form a group. `rebind_recoveries` measures delivery
+delay from the last scheduled change in each group, including normal SRT
+buffering. A final change less than a second before the trace ends leaves
+too little media to pass. Use the separate blackout results for outages
+and the receiver logs to check individual path recovery.
+
 ## Long runs
 
 ```sh

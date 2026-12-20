@@ -59,6 +59,12 @@ def unavailable(events):
         with socket.socket(type=socket.SOCK_DGRAM) as probe:
             try:
                 probe.bind((address, 0))
+                with socket.socket(type=socket.SOCK_DGRAM) as receiver:
+                    receiver.bind((HOST, 0))
+                    probe.connect(receiver.getsockname())
+                    receiver.sendto(b"probe", probe.getsockname())
+                    probe.settimeout(0.5)
+                    probe.recv(5)
             except OSError as error:
                 problems.append(f"{address}: {error.strerror or error}")
     return problems

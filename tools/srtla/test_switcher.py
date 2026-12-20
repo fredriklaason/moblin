@@ -91,6 +91,17 @@ class MatchedRunsTests(unittest.TestCase):
         config.write_text(json.dumps(report))
         self.assertEqual(match_runs([a, b])[str(b)], ("repair+adaptive-reg+retry-handshake+recover-group", "fight"))
 
+    def test_high_latency_repair_does_not_pool_with_registration_alone(self):
+        a = self.capture("a", "calibrated", 23)
+        b = self.capture("b", "calibrated", 23)
+        for folder in (a, b):
+            config = folder / "report.json"
+            report = json.loads(config.read_text())
+            report.update(rapid_registration=True, resume_repair=folder == b)
+            config.write_text(json.dumps(report))
+        matched = match_runs([a, b])
+        self.assertNotEqual(matched[str(a)], matched[str(b)])
+
     def test_refuses_unpaired_seeds(self):
         with self.assertRaisesRegex(ValueError, "same seeds"):
             match_runs([self.capture("a", "fight", 7), self.capture("b", "recovery", 19)])

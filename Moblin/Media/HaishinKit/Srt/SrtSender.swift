@@ -185,6 +185,25 @@ struct SrtHandshakeRetryPolicy {
     }
 }
 
+struct SrtRegistrationRepair {
+    private var last: ContinuousClock.Instant?
+
+    mutating func window(now: ContinuousClock.Instant, lastFeedback: ContinuousClock.Instant,
+                         rttUs: UInt32, latencyMs: UInt16) -> Range<Int64>?
+    {
+        let minimum = Int64(rttUs)
+        let deadline = Int64(latencyMs) * 1000 - minimum / 2 - 30_000
+        guard minimum > 0, minimum < deadline,
+              lastFeedback.duration(to: now) >= .milliseconds(180),
+              last.map({ $0.duration(to: now) >= .seconds(1) }) ?? true
+        else {
+            return nil
+        }
+        last = now
+        return minimum ..< deadline
+    }
+}
+
 struct SrtRepairPolicy {
     let latencyMs: UInt16
 
@@ -344,6 +363,7 @@ class SrtSender: @unchecked Sendable {
     private var peerDestinationSrtSocketId: UInt32 = 0
     private let streamId: String?
     private let experimental: Bool
+    private var registrationRepair = SrtRegistrationRepair()
     private let repairPolicy: SrtRepairPolicy?
     private let repairMonitor: SrtRepairMonitor?
     private(set) var repairRequests = 0
@@ -464,6 +484,26 @@ class SrtSender: @unchecked Sendable {
         } catch {
             logger.info("srt-sender: Input error: \(error)")
         }
+    }
+
+    func repairAfterRegistration(now: ContinuousClock.Instant) {
+        guard state == .connected, !packetsInFlight.isEmpty,
+              let ages = registrationRepair.window(now: now, lastFeedback: latestReceivedPacketTime,
+                                                   rttUs: rttUs, latencyMs: latency)
+        else {
+            return
+        }
+        let queued = numberOfPacketsToRetransmit()
+        for packet in packetsInFlight {
+            let age = packet.createdAt.duration(to: now).microseconds
+            if age < ages.lowerBound || numberOfPacketsToRetransmit() >= 128 {
+                break
+            }
+            if packet.retransmittedAt == nil, ages.contains(age) {
+                appendSequenceNumberToRetransmit(packet.sequenceNumber)
+            }
+        }
+        repairRequests += numberOfPacketsToRetransmit() - queued
     }
 
     func oldestPendingPacketTime() -> ContinuousClock.Instant? {

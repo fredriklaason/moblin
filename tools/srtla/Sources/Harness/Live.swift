@@ -1,5 +1,14 @@
 import Foundation
 
+struct HandshakeRtt {
+    static func sample(reported: Double, handshakeMs: Double, tick: Int) -> Double {
+        guard tick <= 5, handshakeMs >= 300 else {
+            return reported
+        }
+        return max(reported, min(250, handshakeMs / 2))
+    }
+}
+
 final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "srtla.abr")
     private lazy var timer = SimpleTimer(queue: queue)
@@ -17,6 +26,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private var blend: BlendController?
     private var hybrid: HybridController?
     private var ticks = 0
+    private var handshakeMs = 0.0
 
     init(input: String, output: String, latency: UInt16) {
         let env = ProcessInfo.processInfo.environment
@@ -36,7 +46,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             } else {
                 hybrid = HybridController(target: target, latencyMs: self.latency)
             }
-        } else if mode == "fight" {
+        } else if mode == "fight" || mode == "calibrated" {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
         } else if mode == "belabox" {
             algorithm = AdaptiveBitrateSrtBelabox(targetBitrate: target, delegate: self)
@@ -52,7 +62,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         requestWord.mutate { $0 = VideoTier.full.request(bitrate: min(bitrate, target)) }
     }
 
-    func start(client: SrtlaClient, stream: Stream) {
+    func start(client: SrtlaClient, stream: Stream, handshakeMs: Double) {
+        self.handshakeMs = handshakeMs
         if let adaptive {
             do {
                 try startAdaptive(adaptive, client: client, stream: stream)
@@ -73,7 +84,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     private func startController(client: SrtlaClient, stream: Stream) {
-        let interval = mode == "fight" ? 0.2 : 0.02
+        let interval = mode == "fight" || mode == "calibrated" ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
             self.updateController(client: client, stats: stream.stats(), interval: interval)
@@ -86,8 +97,11 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             transport = Int64(Double(transport) * 0.7 + Double(8 * (total - bytes)) * 0.3)
             bytes = total
         }
+        let rtt = mode == "calibrated"
+            ? HandshakeRtt.sample(reported: stats.msRtt, handshakeMs: handshakeMs, tick: ticks)
+            : stats.msRtt
         algorithm?.update(stats: StreamStats(
-            rttMs: stats.msRtt, packetsInFlight: Double(stats.pktFlightSize),
+            rttMs: rtt, packetsInFlight: Double(stats.pktFlightSize),
             transportBitrate: transport, latency: latency,
             mbpsSendRate: stats.mbpsSendRate, relaxed: false
         ))

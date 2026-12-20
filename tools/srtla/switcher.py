@@ -111,7 +111,8 @@ def match_runs(runs):
         route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
-        for key, label in (("adaptive_registration", "adaptive-reg"), ("retry_handshake", "retry-handshake"),
+        for key, label in (("rapid_registration", "rapid-reg"), ("resume_repair", "resume-repair"),
+                           ("adaptive_registration", "adaptive-reg"), ("retry_handshake", "retry-handshake"),
                            ("recover_group", "recover-group")):
             if report.get(key):
                 mode += "+" + label

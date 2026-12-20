@@ -86,7 +86,7 @@ struct SrtlaRegistrationRefresh {
 }
 
 struct SrtlaRegistrationStatus {
-    private var awaitingReply = false
+    private(set) var awaitingReply = false
     private(set) var rejected = false
 
     mutating func request() {
@@ -115,12 +115,15 @@ struct SrtlaAdaptiveRegistrationRefresh {
     private let maximumLevel = 5
     private let maximumInterval = 4000
     private let flapWindow = Duration.seconds(10)
-    private let minimumWakeup = Duration.milliseconds(250)
-    private let idleWakeup = Duration.milliseconds(500)
+    private let rapid: Bool
+
+    init(rapid: Bool = false) {
+        self.rapid = rapid
+    }
 
     func silence(rtt: Int, pending: Bool) -> Duration {
         if pending {
-            .milliseconds(max(250, 2 * rtt + 50))
+            .milliseconds(rapid && rtt >= 125 ? 100 : max(250, 2 * rtt + 50))
         } else {
             .milliseconds(max(1500, 1000 + 2 * rtt))
         }
@@ -130,13 +133,23 @@ struct SrtlaAdaptiveRegistrationRefresh {
         guard level > 0 else {
             return .zero
         }
-        let base = max(300, 2 * rtt)
+        let base = max(300, rapid ? rtt + 100 : 2 * rtt)
         return .milliseconds(min(maximumInterval, base << (level - 1)))
+    }
+
+    private func cooldown(rtt: Int, received: ContinuousClock.Instant) -> Duration {
+        if rapid && episode != received {
+            return .milliseconds(max(300, rtt + 100))
+        }
+        return interval(rtt: rtt)
     }
 
     mutating func shouldSend(now: ContinuousClock.Instant, received: ContinuousClock.Instant,
                              rtt: Int, pending: Bool) -> Bool
     {
+        if rapid, let last, last.duration(to: now) < cooldown(rtt: rtt, received: received) {
+            return false
+        }
         if episode != received {
             episode = received
             if let last, last.duration(to: now) < flapWindow {
@@ -160,20 +173,21 @@ struct SrtlaAdaptiveRegistrationRefresh {
                    rtt: Int, pending: Bool) -> Duration
     {
         var deadline = received + silence(rtt: rtt, pending: pending)
-        if let last, level > 0, episode == received {
-            deadline = max(deadline, last + interval(rtt: rtt))
+        if let last, rapid || (level > 0 && episode == received) {
+            deadline = max(deadline, last + cooldown(rtt: rtt, received: received))
         }
         var delay = now.duration(to: deadline)
         if !pending {
-            delay = min(delay, idleWakeup)
+            delay = min(delay, .milliseconds(rapid ? 150 : 500))
         }
-        return max(delay, minimumWakeup)
+        return max(delay, .milliseconds(rapid ? 40 : 250))
     }
 }
 
 class RemoteConnection: @unchecked Sendable {
     var refreshRegistration = false
     var adaptiveRegistration = false
+    var rapidRegistration = false
     private var registrationStatus = SrtlaRegistrationStatus()
     private var adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh()
     private var refreshTimer: SimpleTimer?
@@ -298,6 +312,10 @@ class RemoteConnection: @unchecked Sendable {
 
     var isRegistered: Bool {
         state == .registered
+    }
+
+    var awaitingRegistration: Bool {
+        registrationStatus.awaitingReply
     }
 
     func score() -> Int {
@@ -626,7 +644,7 @@ class RemoteConnection: @unchecked Sendable {
         delegate?.remoteConnectionOnRegistered()
         connectTimer.stop()
         if adaptiveRegistration {
-            adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh()
+            adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh(rapid: rapidRegistration)
             refreshTimer = SimpleTimer(queue: srtlaClientQueue)
             scheduleAdaptiveRefresh()
         } else if refreshRegistration {
