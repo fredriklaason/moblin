@@ -20,17 +20,32 @@ class Sample:
     queue_kb: float
 
 
+@dataclass(frozen=True)
+class FaultSample(Sample):
+    mtu: float = 0
+    release: float = 0
+    duplicate_pct: float = 0
+    fault: str = "healthy"
+
+
 def read_trace(path, seconds):
     profiles = {}
     with path.open(newline="") as file:
         reader = csv.reader(file)
-        if next(reader, []) != list(Sample.__annotations__):
+        header = next(reader, [])
+        extended = header == [*Sample.__annotations__, *FaultSample.__annotations__]
+        if not extended and header != list(Sample.__annotations__):
             raise ValueError(f"{path}: expected columns {', '.join(Sample.__annotations__)}")
         for line, row in enumerate(reader, 2):
-            if len(row) != 10 or not row[1].strip():
+            if len(row) != len(header) or not row[1].strip():
                 raise ValueError(f"{path}:{line}: incomplete sample")
-            numbers = [float(x) for x in row[:1] + row[2:]]
-            sample = Sample(numbers[0], row[1], *numbers[1:])
+            numbers = [float(x) for x in row[:1] + (row[2:-1] if extended else row[2:])]
+            if extended:
+                sample = FaultSample(numbers[0], row[1], *numbers[1:], row[-1])
+                if sample.duplicate_pct > 100 or sample.release > min(sample.second + 3, seconds):
+                    raise ValueError(f"{path}:{line}: invalid fault parameters")
+            else:
+                sample = Sample(numbers[0], row[1], *numbers[1:])
             previous = profiles.setdefault(sample.link, [])
             if (not all(math.isfinite(x) and x >= 0 for x in numbers)
                     or max(sample.loss_pct, sample.return_loss_pct) > 100 or sample.burst < 1
@@ -52,6 +67,9 @@ class Direction:
         self.times = [s.second for s in samples]
         self.upstream = upstream
         self.rng = random.Random(seed)
+        self.copies = random.Random(f"copies/{seed}")
+        self.duplicate = False
+        self.held = False
         self.pending = deque()
         self.queued = 0
         self.bad = False
@@ -61,6 +79,10 @@ class Direction:
     def send(self, t, size):
         index = bisect.bisect_right(self.times, t) - 1
         sample = self.samples[index]
+        self.duplicate = False
+        self.held = False
+        if isinstance(sample, FaultSample) and sample.mtu and size > sample.mtu:
+            return "mtu", 0, 0
         while self.pending and self.pending[0][0] <= t:
             self.queued -= self.pending.popleft()[1]
         if not (sample.up_mbps if self.upstream else sample.down_mbps):
@@ -95,7 +117,13 @@ class Direction:
         self.last = finish
         self.jitter = correlation * self.jitter + math.sqrt(1 - correlation ** 2) * self.rng.gauss(0, 1)
         propagation = max(0.1, sample.rtt_ms / 2 + self.jitter * sample.jitter_ms)
-        return None, finish - t + propagation / 1000, start - t
+        arrival = finish + propagation / 1000
+        if isinstance(sample, FaultSample) and self.upstream:
+            self.duplicate = sample.duplicate_pct > 0 and self.copies.random() < sample.duplicate_pct / 100
+            if sample.release > arrival:
+                arrival = sample.release
+                self.held = True
+        return None, arrival - t, start - t
 
 
 def roam(path, seconds, seed, count):

@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--mode", choices=MODES, default="classic")
     parser.add_argument("--adaptive", action="store_true", help="Include the experimental delay controller")
     parser.add_argument("--survival", action="store_true", help="Include adaptive, early, ladder and survival")
+    parser.add_argument("--hybrid", action="store_true", help="Include Roam and both Fight/Roam experiments")
     parser.add_argument("--recovery", action="store_true", help="Include adaptive, recovery and roam")
     parser.add_argument("--out", type=Path, default=HERE / "report" / "compare")
     parser.add_argument("--only", choices=ROUTES, default="crowd")
@@ -39,6 +40,10 @@ def main():
         policies.extend(["early", "ladder", "survival"])
     if args.recovery:
         policies.extend(["recovery", "roam"])
+    if args.hybrid:
+        if "roam" not in policies:
+            policies.append("roam")
+        policies.extend(["hybrid", "blend"])
     for mode in policies:
         folder = args.out / mode
         command = [sys.executable, HERE / "harness.py", "--abr", mode, "--mode", args.mode, "--out", folder,

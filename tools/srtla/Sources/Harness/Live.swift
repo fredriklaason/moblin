@@ -14,6 +14,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private var transport: Int64
     private var algorithm: AdaptiveBitrate?
     private var adaptive: AdaptiveController?
+    private var blend: BlendController?
+    private var hybrid: HybridController?
     private var ticks = 0
 
     init(input: String, output: String, latency: UInt16) {
@@ -26,7 +28,15 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         self.latency = Int32(latency)
         transport = Int64(target)
         requestWord = Atomic(VideoTier.full.request(bitrate: min(target, UInt32(adaptiveBitrateStart))))
-        if mode == "fight" {
+        if mode == "hybrid" || mode == "blend" {
+            algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
+            adaptive = AdaptiveController(target: target, latencyMs: self.latency, mode: "roam")
+            if mode == "blend" {
+                blend = BlendController(target: target, latencyMs: self.latency)
+            } else {
+                hybrid = HybridController(target: target, latencyMs: self.latency)
+            }
+        } else if mode == "fight" {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
         } else if mode == "belabox" {
             algorithm = AdaptiveBitrateSrtBelabox(targetBitrate: target, delegate: self)
@@ -38,13 +48,14 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     func adaptiveBitrateSetVideoStreamBitrate(bitrate: UInt32) {
+        guard adaptive == nil else { return }
         requestWord.mutate { $0 = VideoTier.full.request(bitrate: min(bitrate, target)) }
     }
 
     func start(client: SrtlaClient, stream: Stream) {
         if let adaptive {
             do {
-                try startAdaptive(adaptive, stream: stream)
+                try startAdaptive(adaptive, client: client, stream: stream)
             } catch {
                 stream.srtlaError(message: "Cannot start adaptive log: \(error)")
                 return
@@ -65,23 +76,26 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         let interval = mode == "fight" ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
-            if self.ticks % Int(1 / interval) == 0 {
-                let total = client.getTotalByteCount()
-                self.transport = Int64(Double(self.transport) * 0.7 + Double(8 * (total - self.bytes)) * 0.3)
-                self.bytes = total
-            }
-            let stats = stream.stats()
-            self.algorithm?.update(stats: StreamStats(
-                rttMs: stats.msRtt, packetsInFlight: Double(stats.pktFlightSize),
-                transportBitrate: self.transport, latency: self.latency,
-                mbpsSendRate: stats.mbpsSendRate, relaxed: false
-            ))
+            self.updateController(client: client, stats: stream.stats(), interval: interval)
         }
     }
 
-    private func startAdaptive(_ adaptive: AdaptiveController, stream: Stream) throws {
+    private func updateController(client: SrtlaClient, stats: SrtPerformanceData, interval: Double) {
+        if ticks % Int(1 / interval) == 0 {
+            let total = client.getTotalByteCount()
+            transport = Int64(Double(transport) * 0.7 + Double(8 * (total - bytes)) * 0.3)
+            bytes = total
+        }
+        algorithm?.update(stats: StreamStats(
+            rttMs: stats.msRtt, packetsInFlight: Double(stats.pktFlightSize),
+            transportBitrate: transport, latency: latency,
+            mbpsSendRate: stats.mbpsSendRate, relaxed: false
+        ))
+    }
+
+    private func startAdaptive(_ adaptive: AdaptiveController, client: SrtlaClient, stream: Stream) throws {
         let header = "ms,bitrate_kbps,age_ms,send_kbps,rtt_ms,base_rtt_ms,in_flight,excess_ms,"
-            + "state,trigger,naks,sender_drops\n"
+            + "state,trigger,naks,sender_drops,fight_kbps,adaptive_kbps\n"
         let path = folder.appendingPathComponent("adaptive.csv")
         try Data(header.utf8).write(to: path)
         let log = try FileHandle(forWritingTo: path)
@@ -92,12 +106,30 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             let stats = stream.stats()
             let age = stream.pendingMs()
             adaptive.update(stats: stats, pendingMs: Double(age), now: now)
-            self.requestWord.mutate { $0 = adaptive.tier.request(bitrate: UInt32(adaptive.bitrate)) }
+            var bitrate = adaptive.bitrate
+            var fight: Int64 = 0
+            if let algorithm = self.algorithm {
+                self.ticks += 1
+                if self.ticks.isMultiple(of: 2) {
+                    self.updateController(client: client, stats: stats, interval: AdaptiveController.interval)
+                }
+                fight = Int64(algorithm.getCurrentBitrate())
+                if let hybrid = self.hybrid {
+                    bitrate = hybrid.update(stats: stats, pendingMs: Double(age), now: now,
+                                            fight: fight, roam: adaptive.bitrate)
+                } else if let blend = self.blend {
+                    bitrate = blend.update(stats: stats, pendingMs: Double(age), now: now,
+                                           fight: fight, roam: adaptive.bitrate)
+                }
+            }
+            let word = adaptive.tier.request(bitrate: UInt32(bitrate))
+            self.requestWord.mutate { $0 = word }
             let line = [
-                String(Int(now * 1000)), String(adaptive.bitrate / 1000), String(age),
+                String(Int(now * 1000)), String(bitrate / 1000), String(age),
                 String(Int(stats.mbpsSendRate * 1000)), String(stats.msRtt), String(adaptive.baseRtt),
                 String(stats.pktFlightSize), String(Int(adaptive.excess)), adaptive.state,
                 adaptive.trigger, String(stats.pktRecvNakTotal), String(stats.pktSndDropTotal),
+                String(fight / 1000), String(adaptive.bitrate / 1000),
             ].joined(separator: ",") + "\n"
             do {
                 try log.write(contentsOf: Data(line.utf8))

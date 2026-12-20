@@ -27,7 +27,7 @@ const data=__REPORT__;
 const el=s=>document.querySelector(s);
 const buttons=data.rows.map(row=>{
  const button=document.createElement("button");
- button.textContent=({fixed:"Fixed",fight:"Fight",belabox:"BELABOX",adaptive:"Adaptive",early:"Early",recovery:"Recovery",roam:"Roam",ladder:"Ladder",survival:"Survival"})[row.policy];
+ button.textContent=({fixed:"Fixed",fight:"Fight",belabox:"BELABOX",adaptive:"Adaptive",early:"Early",recovery:"Recovery",roam:"Roam",hybrid:"Hybrid",blend:"Blend",ladder:"Ladder",survival:"Survival"})[row.policy];
  el("nav").insertBefore(button,el("select"));
  return button;
 });

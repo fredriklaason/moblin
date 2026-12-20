@@ -1,0 +1,9 @@
+second,link,up_mbps,down_mbps,rtt_ms,jitter_ms,loss_pct,return_loss_pct,burst,queue_kb
+0,wifi,10,20,22,3,0,0,1,80
+0,5g,9,20,48,5,0,0,1,80
+3,wifi,0,0,0,0,0,0,1,0
+5.15,wifi,0.12,2,170,15,0,0,1,24
+5.18,wifi,0,0,0,0,0,0,1,0
+6.65,wifi,0.2,2,170,15,0,0,1,24
+6.68,wifi,0,0,0,0,0,0,1,0
+8,wifi,10,20,22,3,0,0,1,80

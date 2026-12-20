@@ -189,6 +189,64 @@ Keep these results separate from receiver timing measurements.
   SSIM per second. Inspect this alongside the decoded audio measurements.
   The replay simulates decisions only. It does not control OBS or play clips.
 
+### Fight and Roam together
+
+```sh
+./tools/srtla/compare.py --trace tools/srtla/routes/switch.csv --seconds 60 \
+    --video tools/srtla/.build/field/greenwich.webm --video-kbps 4500 \
+    --mode repair --receiver belabox-patched --hybrid --out /tmp/combined
+./tools/srtla/scenes.py /tmp/combined/{fight,roam,hybrid,blend} --out /tmp/scenes
+```
+
+These two harness-only policies run Moblin's Fight every 200 ms and Roam
+every 100 ms against the same live feedback. Only the combined decision
+reaches the encoder. Neither controller sees the network trace, receiver
+score or scene settings. Compare them to separate Fight and Roam runs on
+the same input since each decision changes the next feedback sample.
+
+- `--abr hybrid` uses Fight while delays are high. After a quiet interval
+  it probes toward the higher target, pacing increases. It cuts on sender
+  drops or a rapidly aging queue and pauses increases for 400 ms.
+- `--abr blend` follows Fight with a smaller boost when Roam sees extra
+  capacity. After 300 ms of good feedback it can add up to 100 kbps per
+  tick, limited by the target and a cap based on the Fight rate.
+- In `adaptive.csv`, `bitrate_kbps` is the combined decision. The last two
+  columns show the internal Fight and Roam targets. State and trigger refer
+  to the adaptive side of the decision.
+
+### Which scene would the audience see?
+
+[NOALBS Cloud](https://docs.noalbs.com/guides/switching/) documents a LOW
+scene at 800 kbps or less or RTT of at least 2500 ms. By default, no
+positive bitrate triggers BRB. LOW might still show live video. Compare
+both mappings with `scenes.py` above. The existing `switcher.py` sweep
+remains available for custom two-state switchers.
+
+The replay approximates a single connected OBS output, starts on the normal
+scene and uses one complete second per poll. The `defaults` profile follows
+the [NOALBS v2.21.3 switcher](https://github.com/NOALBS/nginx-obs-automatic-low-bitrate-switching/blob/v2.21.3/src/switcher.rs)
+and [configuration defaults](https://github.com/NOALBS/nginx-obs-automatic-low-bitrate-switching/blob/v2.21.3/src/config.rs).
+A change resets the retry counter. Five more matching polls confirm it.
+Recovery immediately after an offline observation bypasses that delay.
+The `example` profile uses the [distributed example file](https://github.com/NOALBS/nginx-obs-automatic-low-bitrate-switching/blob/v2.21.3/config.json)
+with LOW at 450 kbps or 1500 ms and BRB at 400 kbps.
+The [BELABOX adapter](https://github.com/NOALBS/nginx-obs-automatic-low-bitrate-switching/blob/v2.21.3/src/stream_servers/belabox.rs)
+treats zero as offline. The [SRT Live Server adapter](https://github.com/NOALBS/nginx-obs-automatic-low-bitrate-switching/blob/v2.21.3/src/stream_servers/sls.rs)
+uses a different rule when a publisher is present at zero bitrate.
+
+The inputs are delivered MPEG-TS bytes and the last sender RTT sample
+of each corresponding source second. Actual server sampling windows,
+publisher status, OBS state and scene transitions are unobserved.
+`scenes.csv` records each observation and the scene visible during that
+second. `scores.csv` counts usable and impaired live time for clips on
+LOW plus BRB, and for clips on BRB alone. Receiver disconnects remain
+failed transport runs and cannot be scored as completed captures.
+
+Other tools and hosts use different settings. [Enhanced IRL](https://docs.enhancedirl.com/en/my-obs/scene-switching/)
+documents 300 kbps, 1500 ms and zero for offline. [TRSToolKit](https://help.trstoolkit.com/en-us/3-using-trstoolkit/17-automatic-scene-switching-what-viewers-see-when-your-signal-drops)
+suggests LOW at about a third of the sending bitrate, offline at 200–300
+kbps and a five-second exit delay. Those are recommendations.
+
 ### Degrading gracefully when all links slow down
 
 The [surge route](routes/surge.csv) starts with Wi-Fi and two cellular
@@ -290,6 +348,65 @@ Catalyst libsrt and DataChannel archives as the app and enables
 `SRTO_SRTLAPATCHES`. Resolve Moblin's Xcode packages first. If needed, point
 `MOBLIN_SRT_XCFRAMEWORK` at the resolved libsrt.xcframework in DerivedData.
 The BELABOX bitrate controller and receiver are independent choices.
+
+## Seeded field failures
+
+```sh
+./tools/srtla/fuzz.py --seconds 60 --links 3 --seed 601 --out /tmp/faults.csv
+for policy in fight roam hybrid blend; do
+    ./tools/srtla/harness.py --trace /tmp/faults.csv --seconds 60 --seed 601 \
+        --video tools/srtla/.build/field/greenwich.webm --video-kbps 4500 \
+        --mode repair --abr "$policy" --receiver belabox-patched --packets \
+        --out "/tmp/faults-$policy"
+done
+./tools/srtla/scenes.py /tmp/faults-{fight,roam,hybrid,blend} --out /tmp/fault-scenes
+```
+
+For a faster check of the packet model alone, run
+`cd tools/srtla && SRTLA_FUZZ_SEEDS=1000 python3 -m unittest test_fuzz`.
+It varies datagram size, arrival time and direction and checks queue,
+delay, drop and recovery behavior. It does not launch Swift or send video.
+
+Choose two or three links and at least 24 seconds. Each cycle includes all
+eleven fault types in seeded order. Timing, duration, severity and affected
+links vary. The healthy start and final five seconds allow startup and
+recovery. Reuse the generated CSV, packet seed and reference footage for
+comparisons. Live packet timing and encoder output can still vary. Check
+`bitrate.csv` for late frames when the host is busy.
+
+| Condition | Modeled behavior |
+| --- | --- |
+| Uplink or feedback loss | Blackhole a single direction while the other can still work |
+| MTU black hole | Drop datagrams larger than a link's limit, including simulated IPv4 and UDP headers |
+| Radio stall | Hold upstream packets until a shared release time, then deliver them in a burst |
+| Duplication and reordering | Add delayed copies of selected data packets and high propagation jitter |
+| Bufferbloat | Reduce bandwidth while retaining a large queue |
+| Flapping | Bring the same path up and down repeatedly |
+| Shared congestion | Degrade both cellular paths together, or both available paths for two links |
+| Tunnel | Remove every path simultaneously, including return traffic |
+| Burst loss | Correlate losses in each direction and raise jitter |
+| Unusable Wi-Fi | Blackhole Wi-Fi while its interface still appears present |
+
+Extended traces append `mtu` in bytes, `release` in seconds from the first
+media packet, `duplicate_pct` and the fault name. Zero disables each
+effect. Original ten-column traces still work. In `timeline.csv`,
+`held` and `duplicates` count delayed originals and extra scheduled copies.
+Forwarded counts exclude those extra copies. A scheduled fault may affect
+no packets if that link was already idle.
+
+The [flap regression](routes/flap.csv) has two brief Wi-Fi returns before
+a stable recovery. Use 14 seconds. A forward counts only when the packet
+was queued after recovery and delivered before the next outage.
+A strict `rejoined` failure is expected for the brief windows even if
+the other path delivers all media. The [dead zone](routes/dead-zone.csv)
+removes all three links for about 12 seconds. Use 30 seconds. A disconnect
+ends the harness session. No automatic app reconnect is simulated.
+
+These stress traces model effects on packets. They do not exercise DHCP,
+NAT rebinding, changing IP addresses, captive portal authentication,
+DNS, carrier selection, phone thermal throttling or background suspension.
+Validate those separately on devices. The seeded distribution deliberately
+overrepresents faults and cannot estimate their frequency in the field.
 
 ## Long runs
 

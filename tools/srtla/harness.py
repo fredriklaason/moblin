@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
-ABR_MODES = ("fight", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "ladder", "survival")
+ABR_MODES = ("fight", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
 MODES = ("classic", "experimental", "failover", "retry", "repair", "guarded")
 
 
@@ -114,19 +114,31 @@ def recoveries(profiles):
     events = []
     for name, samples in profiles.items():
         down = None
+        previous = None
         for sample in samples:
             if not sample.up_mbps and down is None:
+                if previous is not None:
+                    previous["next_down"] = sample.second
                 down = sample.second
             elif sample.up_mbps and down is not None:
-                events.append(dict(link=name, down=down, up=sample.second, resumed_ms=None))
+                previous = dict(link=name, down=down, up=sample.second, resumed_ms=None, next_down=None)
+                events.append(previous)
                 down = None
     return events
+
+
+def record_forward(pending, enqueued, delivered):
+    while pending and pending[0]["next_down"] is not None and delivered >= pending[0]["next_down"]:
+        pending.popleft()
+    if pending and enqueued >= pending[0]["up"]:
+        event = pending.popleft()
+        event["resumed_ms"] = round((delivered - event["up"]) * 1000, 1)
 
 
 def counters():
     return dict(data=0, forwarded=0, lost=0, blackout=0, overflow=0, tail=0, retransmits=0,
                 control_drops=0, reverse_drops=0, max_queue_ms=0, bytes_forwarded=0,
-                same_link=0, other_link=0, retry_drops=0, nak_packets=0)
+                same_link=0, other_link=0, retry_drops=0, nak_packets=0, mtu=0, duplicates=0, held=0)
 
 
 def belabox(stack, proc, port, folder):
@@ -152,6 +164,9 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
     paths = [{up: Direction(samples, up, f"{args.seed}/{name}/{up}") for up in (True, False)}
              for name, samples in profiles.items()]
     events = recoveries(profiles)
+    pending = {name: deque() for name in names}
+    for event in events:
+        pending[event["link"]].append(event)
     recorder = Recorder(names) if args.record else None
     packets = PacketTrace(stack.enter_context((folder / "packets.csv").open("w", newline="")) if args.packets else None)
     timeline = defaultdict(counters)
@@ -188,9 +203,7 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                     recorder.observe(now, names[links.index(sock)], False, packet, len(packet) + 28)
                 if link is not None:
                     row = timeline[int(now - start), link]
-                    for event in events:
-                        if event["link"] == names[link] and event["resumed_ms"] is None and enqueued >= event["up"]:
-                            event["resumed_ms"] = round((now - start - event["up"]) * 1000, 1)
+                    record_forward(pending[names[link]], enqueued, now - start)
                     row["forwarded"] += 1
                     row["bytes_forwarded"] += len(packet) + 28
                     row["tail"] += int(tail)
@@ -200,6 +213,9 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                     output = proc.stdout.readline()
                     if not output:
                         write_timeline(folder, names, timeline, None)
+                        messages = (folder / "stream.log").read_text(errors="replace").splitlines()
+                        if "SRT disconnected" in messages or "Connection was broken" in messages:
+                            raise RuntimeError("SRT disconnected before media drained")
                         raise RuntimeError("Transport ended before media drained")
                     result = json.loads(output)
                     stats = []
@@ -263,6 +279,13 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                     elif not payload:
                         row["control_drops" if upstream else "reverse_drops"] += 1
                     continue
+                if paths and data:
+                    path = paths[i][True]
+                    row["held"] += int(path.held)
+                    if path.duplicate:
+                        serial += 1
+                        row["duplicates"] += 1
+                        heapq.heappush(due, (now + delay + 0.035, serial, sock, packet, dest, None, False, t))
                 serial += 1
                 heapq.heappush(due, (now + delay, serial, sock, packet, dest,
                                      i if data else None, data and (index >= counts[1] if counts else t >= args.seconds - 0.5), t))
@@ -319,6 +342,9 @@ def run(args, scenario, profiles, counts):
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    if proc.poll() is None:
+                        proc.kill()
     if args.packets:
         with (folder / "missing.csv").open() as ranges, (folder / "packets.csv").open() as events:
             result["missing_evidence"] = missing_evidence(ranges, events)
@@ -527,7 +553,7 @@ def main():
                 shutil.copyfile(trace, copy)
         try:
             result = run(args, scenario, profiles.get(scenario, {}), counts)
-            drops = sum(link["lost"] + link["blackout"] + link["overflow"] for link in result["links"])
+            drops = sum(link["lost"] + link["blackout"] + link["overflow"] + link["mtu"] for link in result["links"])
             detail = (f"{result['received']}/{result['sent']} delivered, {drops} dropped on wire, "
                       f"{result['retransmits']} retransmits, {result['p95_ms']:.1f} ms p95, "
                       f"{result['max_gap_ms']:.1f} ms max gap")
