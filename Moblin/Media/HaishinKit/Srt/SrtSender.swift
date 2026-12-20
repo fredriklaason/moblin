@@ -174,12 +174,29 @@ private enum HandshakeType: UInt32 {
     case induction = 0x0000_0001
 }
 
+struct SrtRepairPolicy {
+    let latencyMs: UInt16
+
+    func shouldRepair(ageUs: Int64, sinceRetryUs: Int64?, rttUs: UInt32) -> Bool {
+        let rtt = Int64(rttUs)
+        guard ageUs + rtt / 2 < 1000 * Int64(latencyMs) else {
+            return false
+        }
+        if let sinceRetryUs {
+            return sinceRetryUs >= max(80000, 2 * rtt)
+        }
+        return ageUs >= max(160000, 3 * rtt)
+    }
+}
+
 class SrtSender: @unchecked Sendable {
     weak var delegate: (any SrtSenderDelegate)?
     private var nextSequenceNumber: UInt32 = .random(in: 0 ..< 10000)
     private var peerDestinationSrtSocketId: UInt32 = 0
     private let streamId: String?
     private let experimental: Bool
+    private let repairPolicy: SrtRepairPolicy?
+    private(set) var repairRequests = 0
     private var packetsToSend: Deque<SrtDataPacket> = []
     private var packetsInFlight: Deque<SrtDataPacket> = []
     private var packetsInFlightBySequenceNumber: [UInt32: SrtDataPacket] = [:]
@@ -204,7 +221,8 @@ class SrtSender: @unchecked Sendable {
     private var clock = SrtClock()
     private let connectTimer = SimpleTimer(queue: srtlaClientQueue)
 
-    init(streamId: String?, latency: UInt16, experimental: Bool) {
+    init(streamId: String?, latency: UInt16, experimental: Bool, repairStalls: Bool = false) {
+        repairPolicy = repairStalls ? SrtRepairPolicy(latencyMs: latency) : nil
         self.streamId = streamId
         self.latency = latency
         self.experimental = experimental
@@ -258,6 +276,15 @@ class SrtSender: @unchecked Sendable {
         guard state == .connected else {
             return
         }
+        if let repairPolicy, let head = packetsInFlight.first, packetsInFlight.count > 1,
+           numberOfPacketsToRetransmit() == 0,
+           repairPolicy.shouldRepair(ageUs: head.createdAt.duration(to: now).microseconds,
+                                     sinceRetryUs: head.retransmittedAt?.duration(to: now).microseconds,
+                                     rttUs: rttUs)
+        {
+            appendSequenceNumberToRetransmit(head.sequenceNumber)
+            repairRequests += 1
+        }
         outputPackets(now: now)
         dropOldPackets(now: now)
         checkIfConnected(now: now)
@@ -270,6 +297,10 @@ class SrtSender: @unchecked Sendable {
         } catch {
             logger.info("srt-sender: Input error: \(error)")
         }
+    }
+
+    func oldestPendingPacketTime() -> ContinuousClock.Instant? {
+        packetsInFlight.first?.createdAt ?? packetsToSend.first?.createdAt
     }
 
     func getPerformanceData() -> SrtPerformanceData? {

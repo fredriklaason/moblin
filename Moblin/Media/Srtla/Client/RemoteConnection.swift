@@ -254,12 +254,17 @@ class RemoteConnection: @unchecked Sendable {
         packetsInFlight = packetsInFlight.filter { sn in !isSrtSnAcked(sn: sn, ackSn: ackSn) }
     }
 
-    func handleSrtNakSn(sn: UInt32) {
+    func handleSrtNakSn(sn: UInt32) -> Bool {
         if packetsInFlight.remove(sn) == nil {
-            return
+            return false
         }
         health?.recordLoss()
         windowSize = max(windowSize - windowDecrement, windowMinimum * windowMultiply)
+        return true
+    }
+
+    func isInFlight(sn: UInt32) -> Bool {
+        packetsInFlight.contains(sn)
     }
 
     func handleSrtlaAckSn(sn: UInt32) {

@@ -34,6 +34,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private var localListener: LocalListener?
     private weak let delegate: (any SrtlaDelegate)?
     private let preferResponsiveLinks: Bool
+    private let preferAlternateRetransmissions: Bool
+    private var lostPaths: SrtlaLostPathCache?
     private let passThrough: Bool
     private var connectTimer = SimpleTimer(queue: srtlaClientQueue)
     private var state: State = .idle {
@@ -66,10 +68,12 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         connectionPriorities: SettingsStreamSrtConnectionPriorities,
         srtImplementation: SettingsStreamSrtImplementation,
         srtlaImplementation: SettingsStreamSrtlaImplementation,
-        preferResponsiveLinks: Bool = false
+        preferResponsiveLinks: Bool = false,
+        preferAlternateRetransmissions: Bool = false
     ) {
         self.delegate = delegate
         self.preferResponsiveLinks = preferResponsiveLinks
+        self.preferAlternateRetransmissions = preferAlternateRetransmissions && !passThrough
         self.passThrough = passThrough
         self.mpegtsPacketsPerPacket = mpegtsPacketsPerPacket
         self.packetPadding = packetPadding
@@ -122,6 +126,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
             }
             self.totalByteCount = 0
             self.srtAckDeduplicator = .init()
+            self.lostPaths = self.preferAlternateRetransmissions ? .init() : nil
             self.host = host
             self.port = port
             logger.info("srtla: Using destination address \(host) and port \(port)")
@@ -249,7 +254,12 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     }
 
     func handleLocalPacket(packet: Data) {
-        guard let connection = selectRemoteConnection() else {
+        let connection = if lostPaths != nil, isSrtRetransmittedDataPacket(packet: packet) {
+            selectRetransmissionConnection(sn: getSrtSequenceNumber(packet: packet))
+        } else {
+            selectRemoteConnection()
+        }
+        guard let connection else {
             return
         }
         connection.sendSrtPacket(packet: packet)
@@ -449,6 +459,22 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         }
         return selectedConnection ?? fallback
     }
+
+    private func selectRetransmissionConnection(sn: UInt32) -> RemoteConnection? {
+        let lostPath = lostPaths?.lostPath(sn: sn)
+        return selectSrtlaRetransmissionPath(links: remoteConnections) { connection in
+            let score = connection.score()
+            let stalled = score >= 0 && connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
+            if stalled {
+                connection.probeStalledLink()
+            }
+            return SrtlaRetransmissionCandidate(
+                score: score,
+                stalled: stalled,
+                avoided: ObjectIdentifier(connection) == lostPath || connection.isInFlight(sn: sn)
+            )
+        }
+    }
 }
 
 extension SrtlaClient: RemoteConnectionDelegate {
@@ -512,7 +538,9 @@ extension SrtlaClient: RemoteConnectionDelegate {
 
     func remoteConnectionOnSrtNak(sn: UInt32) {
         for connection in remoteConnections {
-            connection.handleSrtNakSn(sn: sn)
+            if connection.handleSrtNakSn(sn: sn) {
+                lostPaths?.recordLoss(sn: sn, path: ObjectIdentifier(connection))
+            }
         }
     }
 
