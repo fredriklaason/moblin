@@ -175,6 +175,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--binary", type=Path, default=HERE / ".build/release/Harness")
+    parser.add_argument("--control-binary", type=Path, help="Use a separate sender for handshake controls")
     parser.add_argument("--swift-reconnect", action="store_true")
     parser.add_argument("--video-encoder", choices=("x264", "videotoolbox"), default="x264")
     parser.add_argument("--encoder-binary", type=Path, default=HERE / ".build/encode")
@@ -186,6 +187,8 @@ def main():
         args.swift_reconnect = True
     elif args.swift_reconnect and args.suite != "group":
         parser.error("--swift-reconnect requires group")
+    if args.control_binary and args.suite != "handshake":
+        parser.error("--control-binary requires handshake")
     root = args.out.resolve()
     reference = args.reference.resolve(strict=True)
     cases = list(validation(args.suite) if args.validation else plan(args.suite))
@@ -209,9 +212,11 @@ def main():
             parser.error("Unknown event for this design")
     random.Random(18).shuffle(cases)
     binary = args.binary.resolve(strict=True)
+    control = args.control_binary.resolve(strict=True) if args.control_binary else binary
     encoder_binary = args.encoder_binary.resolve(strict=True)
-    binaries = [binary, encoder_binary, HERE / ".build/peers/belabox", HERE / ".build/peers/patched"]
-    digests = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in binaries}
+    binaries = dict(candidate=binary, control=control, encoder=encoder_binary,
+                    belabox=HERE / ".build/peers/belabox", patched=HERE / ".build/peers/patched")
+    digests = {role: hashlib.sha256(path.read_bytes()).hexdigest() for role, path in binaries.items()}
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     root.mkdir(parents=True)
@@ -234,7 +239,8 @@ def main():
     with ThreadPoolExecutor(args.jobs) as pool:
         jobs = []
         for i, case in enumerate(cases):
-            jobs.append(pool.submit(run, root, args.suite, case, reference, binary,
+            sender = control if case[-1] == "control" else binary
+            jobs.append(pool.submit(run, root, args.suite, case, reference, sender,
                                     args.video_encoder, encoder_binary, args.swift_reconnect))
             if i < args.jobs - 1:
                 time.sleep(0.6)

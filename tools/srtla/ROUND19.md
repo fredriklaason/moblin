@@ -8,7 +8,7 @@ These are short local replays on a single Mac. The receiver combines BELABOX wit
 
 Each verified frame matches the decoded sender picture at the same timestamp and has a detectable 997 Hz tone at the receiver. This measures transport damage against the encoded stream. It cannot judge how closely the encoder preserved the camera original or how intelligible speech would sound. A verified return needs 30 consecutive source frames in one session with at most 200 ms between deliveries. A recovery pass also needs a verified second at the end and successful drain. Missing time includes startup unless marked otherwise.
 
-The main results file contains 244 trials, including 144 with confirmed hardware encoding. Of the 244, 232 passed the recovery check. The 12 failures comprise four triple-loss setup controls, six repeated restart controls and two paced walks. All are in the results. In 27 runs the encoder missed a scheduling deadline by over 33 ms. The longest lateness was 95 ms. Do not interpret small differences as reliable wins. The initial incomplete setup pilot, encoder smoke checks, short pacing diagnostics and 18 Python-only reconnect comparisons are separate from these totals.
+There are 280 scored trials in two files. The main results file contains 244 trials, including 144 with confirmed hardware encoding. Of the 244, 232 passed the recovery check. The 12 failures comprise four triple-loss setup controls, six repeated restart controls and two paced walks. All are in the results. In 27 runs the encoder missed a scheduling deadline by over 33 ms. The longest lateness was 95 ms. Do not interpret small differences as reliable wins. The initial incomplete setup pilot, encoder smoke checks, short pacing diagnostics and 18 Python-only reconnect comparisons are separate from these totals.
 
 ## Handshake retries
 
@@ -121,4 +121,23 @@ python3 score_candidates.py "$out"/*/ --combined "$out/results.csv"
 python3 -m unittest discover
 HARNESS_VIDEO_ENCODER=videotoolbox python3 -m unittest test_encoder
 swift test
+```
+
+## Checking the isolated sender
+
+For a separate comparison, the harness compiled the unmodified sender file from each local revision. The control was `01bb4d448` (the late-handshake fix) and the candidate was `26d541373` (one additional commit). The surrounding SRTLA client, radio simulation and media path are the same in both runs. These are sender comparisons, not full builds of each app running over cellular. The fixture removes calls to unavailable research counters and controls. Use the resulting executables only for Classic, fixed-rate setup tests. The retry behavior comes from the source file in each executable. The harness retry flag only labels its arm here.
+
+The separate branch results file has 36 trials. With setup loss, the candidate connected on the first attempt in 12/12 runs versus 0/12 controls. Four controls eventually recovered. The other eight never delivered a verified second within their time limits. With one packet lost on a distant link, mean arrival time for verified picture and tone dropped from 15.02 to 4.07 seconds. With three consecutive lost replies, all four candidate runs delivered verified media after 4.42 seconds on average. All four corresponding controls delivered none in 24 seconds.
+
+All 12 healthy runs succeeded. The four short-path pairs sent two setup packets per sender and showed practically identical arrival times (1.28 seconds). On the two healthy long-path pairs, retries added one setup packet per run. Mean arrival time was 3.44 versus 3.43 seconds. Five of the 36 trials exceeded 33 ms of encoder lateness. With the main experiments this gives 32 timing warnings across the 280 trials.
+
+The candidate makes retries automatic in the Swift sender, including plain SRT. It keeps the first challenge if another induction reply arrives during the conclusion phase. The research sender accepts a changed challenge. Both stop retrying at the original five-second timeout. The isolated candidate passed 14 targeted Catalyst tests. The app builds in this round used local 27.2 deployment targets, ad-hoc signing and the C++ runtime linker flag on the command line.
+
+```sh
+pair=.build/handshake-pair
+python3 build_handshake.py fix/srt-ignore-late-handshakes fix/srt-handshake-retries --out "$pair"
+python3 candidates.py handshake --field --control-binary "$pair/control" --binary "$pair/candidate" --reference "$long" --out "$out/branch"
+python3 candidates.py handshake --validation --control-binary "$pair/control" --binary "$pair/candidate" --reference "$short" --out "$out/branch-check"
+python3 candidates.py handshake --event clean --control-binary "$pair/control" --binary "$pair/candidate" --reference "$short" --out "$out/branch-clean"
+python3 score_candidates.py "$out/branch" "$out/branch-check" "$out/branch-clean" --combined "$out/branch-results.csv"
 ```
