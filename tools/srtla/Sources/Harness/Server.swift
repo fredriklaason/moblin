@@ -31,6 +31,7 @@ func listenSrt(latency: Int32) throws -> (Int32, UInt16) {
 final class Group: @unchecked Sendable {
     private let listener: NWListener
     private let client: SrtlaServerClient
+    private let maintenance = SimpleTimer(queue: srtlaServerQueue)
     private var id = Data()
 
     init(port: UInt16) throws {
@@ -49,6 +50,12 @@ final class Group: @unchecked Sendable {
             connection.start(queue: srtlaServerQueue)
             self.register(connection)
         }
+        maintenance.startPeriodic(interval: 3) { [weak self] in
+            guard let self, self.client.handlePeriodicTimer() else { return }
+            self.client.stop()
+            self.id = Data()
+            self.maintenance.stop()
+        }
         listener.start(queue: srtlaServerQueue)
         guard ready.wait(timeout: .now() + 3) == .success, let port = listener.port else {
             throw "SRTLA listener failed"
@@ -57,9 +64,14 @@ final class Group: @unchecked Sendable {
     }
 
     private func register(_ connection: NWConnection) {
-        connection.receiveMessage { packet, _, _, _ in
-            guard let packet, packet.count == 258 else { return }
-            let type = SrtlaPacketType(rawValue: getSrtControlPacketType(packet: packet))
+        connection.receiveMessage { packet, _, _, error in
+            guard error == nil else { return }
+            guard let packet, packet.count == 258, !isSrtDataPacket(packet: packet),
+                  let type = SrtlaPacketType(rawValue: getSrtControlPacketType(packet: packet)),
+                  type == .reg1 || type == .reg2 else {
+                self.register(connection)
+                return
+            }
             let response: Data
             let registered = type == .reg2 && packet.dropFirst(2) == self.id
             if type == .reg1 {
