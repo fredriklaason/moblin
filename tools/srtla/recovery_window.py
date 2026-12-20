@@ -20,6 +20,31 @@ def window_stats(attempt, start, end):
                 usable_keys=sum(k + 30 <= end for k in matched))
 
 
+def controller_stats(rows, epoch, start_s, end_s):
+    result = dict(controller_ticks=0, delivery_cuts=0, emergency_cuts=0, limited_ticks=0,
+                  first_delivery_cut_s=None, first_emergency_cut_s=None)
+    previous = {"delivery_cuts": 0, "emergency_cuts": 0}
+    samples = []
+    for row in rows:
+        t = int(row["uptime_ns"]) / 1e9 - epoch
+        if t >= end_s:
+            break
+        for key, first in (("delivery_cuts", "first_delivery_cut_s"), ("emergency_cuts", "first_emergency_cut_s")):
+            current = int(row[key])
+            if t >= start_s and current > previous[key]:
+                result[key] += current - previous[key]
+                if result[first] is None:
+                    result[first] = round(t, 4)
+            previous[key] = current
+        if t >= start_s:
+            result["controller_ticks"] += 1
+            result["limited_ticks"] += int(row["applied_bps"]) < int(row["requested_bps"])
+            if row["delivered_bps"]:
+                samples.append(int(row["delivered_bps"]))
+    return dict(result, delivery_samples=len(samples),
+                acknowledged_kbps=round(sum(samples) / len(samples) / 1000) if samples else None)
+
+
 def analyze(folder, start_s, end_s):
     report = json.loads((folder / "recovery.json").read_text())
     start, end = (math.ceil(round(t * 30, 6)) for t in (start_s, end_s))
@@ -39,6 +64,9 @@ def analyze(folder, start_s, end_s):
                   start_frame=start, stop_frame=end, initial_kbps=int(rows[0]["target_kbps"]),
                   encoded_kbps=round(0.24 * sum(int(r["ts_bytes"]) for r in rows) / len(rows)),
                   **window_stats(attempt, start, end))
+    if any(report.get(flag) for flag in ("delivery_log", "delivery_aware", "emergency_cut")):
+        with (path / "controller.csv").open() as source:
+            result.update(controller_stats(csv.DictReader(source), report["epoch"], start_s, end_s))
     lost = unrepaired_packets(path, start_s, end_s)
     if lost is not None:
         result.update(unrepaired=len(lost), overflow=sum(p["drop"] == "overflow" for p in lost),

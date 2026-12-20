@@ -1,0 +1,4 @@
+second,link,up_mbps,down_mbps,rtt_ms,jitter_ms,loss_pct,return_loss_pct,burst,queue_kb
+0,phone,10,30,45,6,0,0,1,80
+0,hotspot,9,27,65,8,0,0,1,80
+0,hotspot.wifi,45,135,5,1,0,0,1,80

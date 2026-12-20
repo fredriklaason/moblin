@@ -7,6 +7,7 @@ struct ReboundSample {
     var dropped: Int32
     var sendMbps: Double
     var transportBps: Int64?
+    var deliveredBps: Int64? = nil
 }
 
 final class ReboundController {
@@ -20,6 +21,11 @@ final class ReboundController {
     private let catchUp: Bool
     private(set) var catchUpSteps = 0
     private let accelerated: Bool
+    private let deliveryAware: Bool
+    private(set) var deliveryCuts = 0
+    private var shortfallTicks = 0
+    private var offeredHistory: [Double] = []
+    private var previousBacklog: Double?
     private(set) var bitrate: Int64
     private(set) var state = "start"
     private(set) var baseRtt = 0.0
@@ -50,8 +56,9 @@ final class ReboundController {
     }
 
     init(target: UInt32, latencyMs: Int32, start: Int64 = adaptiveBitrateStart, surge: Bool = false,
-         accelerated: Bool = false, catchUp: Bool = false)
+         accelerated: Bool = false, catchUp: Bool = false, deliveryAware: Bool = false)
     {
+        self.deliveryAware = deliveryAware
         self.target = Int64(target)
         self.latencyMs = Double(max(latencyMs, 100))
         self.surge = surge || catchUp
@@ -78,6 +85,8 @@ final class ReboundController {
         trackRtt(sample.rttMs)
         let backlog = max(0, Double(sample.pendingMs) - sample.rttMs)
         let quiet = !rising && !newDrops && lossRatio < 0.05 && backlog < latencyMs * 0.15
+        let shortfall = deliveryShortfall(sample, congested: rising || newDrops || lossRatio >= 0.02,
+                                          backlog: backlog)
         stableTicks = quiet ? stableTicks + 1 : 0
         let persistentDelay = queueMs > delayLimit && stableTicks < 5
         let draining = tracksCollapse && !newDrops && !rising && previousPending.map {
@@ -92,16 +101,51 @@ final class ReboundController {
         }
         if newDrops || backlog > latencyMs * 0.5 || queueMs > max(delayLimit * 2.5, latencyMs * 0.3) {
             if !holdForDrain(sample, draining: draining) {
-                cut(sample, factor: 0.6, reason: "severe")
+                cut(sample, factor: 0.6, reason: "severe", delivered: shortfall)
             }
         } else if persistentDelay || backlog > latencyMs * 0.25 || lossRatio > 0.15 {
             if !holdForDrain(sample, draining: draining) {
-                cut(sample, factor: 0.85, reason: "congested")
+                cut(sample, factor: 0.85, reason: "congested", delivered: shortfall)
             }
+        } else if let shortfall, !draining {
+            cut(sample, factor: 0.85, reason: "delivery", delivered: shortfall)
         } else {
             grow(sample)
         }
         return bitrate
+    }
+
+    private func deliveryShortfall(_ sample: ReboundSample, congested: Bool, backlog: Double) -> Double? {
+        guard deliveryAware else { return nil }
+        let growth = backlog - (previousBacklog ?? backlog)
+        previousBacklog = backlog
+        let current = sample.sendMbps * 1e6
+        let offered = ([current, Double(bitrate) * 1.1] + laggedOffered(rttMs: sample.rttMs)).min()!
+        offeredHistory.append(current)
+        if offeredHistory.count > 30 {
+            offeredHistory.removeFirst()
+        }
+        guard let delivered = sample.deliveredBps.map(Double.init) else {
+            shortfallTicks = 0
+            return nil
+        }
+        let evidence = congested || growth > max(20, latencyMs * 0.03)
+            || (backlog > latencyMs * 0.15 && growth >= 0)
+        let short = delivered < offered * 0.8 && offered - delivered >= 150_000
+        shortfallTicks = evidence && short ? shortfallTicks + 1 : 0
+        return shortfallTicks >= 2 ? delivered : nil
+    }
+
+    private func laggedOffered(rttMs: Double) -> [Double] {
+        guard let previous = offeredHistory.last else {
+            return []
+        }
+        let lag = Int((rttMs / 1000 / Self.interval).rounded())
+        let window = offeredHistory.dropLast(lag).suffix(3)
+        guard !window.isEmpty else {
+            return [previous]
+        }
+        return [previous, window.reduce(0, +) / Double(window.count)]
     }
 
     private func lossRatio(_ sample: ReboundSample) -> Double {
@@ -135,7 +179,7 @@ final class ReboundController {
         return true
     }
 
-    private func cut(_ sample: ReboundSample, factor: Double, reason: String) {
+    private func cut(_ sample: ReboundSample, factor: Double, reason: String, delivered: Double? = nil) {
         cleanTicks = 0
         confirmTicks = 0
         state = reason
@@ -143,13 +187,14 @@ final class ReboundController {
             holdTicks -= 1
             return
         }
+        shortfallTicks = 0
         if accelerating, ticksSinceAcceleration <= Self.overshootWindow {
             overshoots = min(overshoots + 1, 2)
         }
         if tracksCollapse {
             if surging || accelerating {
                 collapsePeak = bitrate
-            } else if reason == "severe" {
+            } else if reason == "severe" || delivered != nil {
                 collapsePeak = max(collapsePeak, bitrate)
             }
             surging = false
@@ -160,6 +205,14 @@ final class ReboundController {
         var next = Int64(Double(bitrate) * factor)
         if let sent = sample.transportBps, sent > 0, reason == "severe" {
             next = min(next, max(Int64(Double(sent) * 0.9), bitrate / 2))
+        }
+        if let delivered {
+            let paced = max(Int64(delivered * 0.9), bitrate / 2)
+            if paced < next || reason == "delivery" {
+                next = min(next, paced)
+                state = "delivery"
+                deliveryCuts += 1
+            }
         }
         bitrate = max(Self.minimum, next)
         holdTicks = max(2, Int((max(smoothRtt, baseRtt) * 2 / 1000 / Self.interval).rounded(.up)))

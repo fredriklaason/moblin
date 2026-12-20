@@ -1073,6 +1073,62 @@ With `--packets`, unrepaired counts use the time of the first send at
 the relay. Overflow is a subset whose first send hit a full queue.
 Columns prefixed with `session_` describe the entire receiver run.
 
+### Testing feedback and keyframe pacing
+
+Use the Surge walking command with `--second-chance`, `--confirmed-retries`,
+`--live-health` and `--delivery-log`. Leave out `--encoder-limit`. Keep that control
+and run the same seed in separate output directories with one or more of
+these switches. None changes the app defaults.
+
+- `--delivery-aware` lets Surge reduce its target when acknowledged data
+  falls behind the sending rate for two ticks with congestion evidence.
+  It compares against recent offered traffic to avoid treating a single
+  keyframe spike as a sustained shortfall.
+- `--keyframe-pacing` spreads keyframe bursts and queued traffic behind
+  them in FIFO order. A 32 kB bucket refills at 1.5 times the estimated
+  input rate with a 10 Mbps minimum. Repairs bypass the hold but consume
+  tokens. Once a packet reaches a quarter of SRT latency or 200 ms,
+  whichever is shorter, pacing stops holding it. Ordinary sender limits
+  still apply. Inspect `pacing_stats` for holds and deadline releases.
+  Add `--pace-bursts` to apply the same bound when the unsent queue reaches
+  64 kB without a keyframe. The `otherBursts` count records these starts.
+- `--emergency-cut` temporarily caps the encoder request after the Surge
+  decision. A stalled queue or new drops with excess backlog can trigger
+  it. The ceiling is 2 Mbps. With measurable delivery of at least 300 kbps
+  the cap follows 80% of that rate, bounded to 500–2000 kbps. It never
+  raises a Surge request. Five clean ticks allow a gradual release.
+  The cap also starts rising after five seconds with at least two seconds
+  free of new distress, or on a quiet tick after 15 seconds.
+  The controller sees sender telemetry and ACKs. It has no
+  access to the trace, scheduled address changes or receiver scores.
+
+To isolate keyframe bursts, use [steady-hotspot](routes/steady-hotspot.csv)
+without `--rebind` at 8000 kbps. Both cellular uplinks stay up at 10 and
+9 Mbps with 80 kB queues, no injected packet loss and a separate Wi-Fi
+hop for the hotspot. Compare with and without pacing at the same seed.
+Count overflow in `timeline.csv` even if retransmission repairs the damage.
+
+Both rate experiments require Surge and imply delivery logging. Pacing
+requires a live encoder and the Swift sender. To measure it on its own
+with another ABR mode, omit the delivery flags.
+
+Each logged attempt writes `controller.csv` at 200 ms intervals. Subtract
+the run's `epoch` from `uptime_ns / 1e9` for source time. An empty delivery
+estimate means unknown. Zero means no recent acknowledgements after
+startup or a prolonged unacknowledged flight. The estimate counts original
+SRT data packet bytes credited by SRTLA ACKs over 500 ms. A retry can
+satisfy an original sequence number once. It does not add another packet
+to the estimate. ACK loss and batching affect this signal. It measures
+neither spare capacity nor decoded video.
+
+Compare `requested_bps` after Surge with `applied_bps` after the emergency
+cap, then check actual encoder output in `bitrate.csv`. The counters in
+the log are cumulative within an attempt. The window tool above reports
+increments in the selected interval, the first cut times and the number
+of ticks when the emergency cap lowered the request. Check full-session
+verified live frames and damage too. A cut can protect the decoder while
+making the switcher stay on clips longer.
+
 ### Live receiver alerts
 
 `--live-health` starts a single-threaded FFmpeg decoder in parallel with

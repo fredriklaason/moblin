@@ -133,6 +133,7 @@ struct KeyframeRecovery {
 }
 
 final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
+    private let keyframePacing = ProcessInfo.processInfo.environment["HARNESS_KEYFRAME_PACING"] == "1"
     private let secondChance = ProcessInfo.processInfo.environment["HARNESS_SECOND_CHANCE"] == "1"
     private let replay = ProcessInfo.processInfo.environment["HARNESS_RESUME_REPAIR"] == "1"
     private let sender: SrtSender
@@ -161,7 +162,7 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         recoverGroup: ProcessInfo.processInfo.environment["HARNESS_GROUP"] == "1",
         adaptiveRegistration: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_REG"] == "1",
         rapidRegistration: ProcessInfo.processInfo.environment["HARNESS_RAPID_REG"] == "1",
-        estimateLinkCapacity: ProcessInfo.processInfo.environment["HARNESS_LINK_REPLAY"] == "1",
+        estimateLinkCapacity: live?.trackDelivery == true || ProcessInfo.processInfo.environment["HARNESS_LINK_REPLAY"] == "1",
         preferConfirmedRetransmissions: ["on": true, "off": false][
             ProcessInfo.processInfo.environment["HARNESS_CONFIRMED_RETRIES"] ?? "auto"
         ] ?? (secondChance && !replay ? false : nil),
@@ -192,7 +193,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
                            bandwidthAware: ProcessInfo.processInfo.environment["HARNESS_PACED_REPLAY"] == "1",
                            capacityReplay: ProcessInfo.processInfo.environment["HARNESS_CAPACITY_REPLAY"] == "1",
                            secondChance: secondChance,
-                           priorityRetries: ProcessInfo.processInfo.environment["HARNESS_PRIORITY_RETRIES"] == "1")
+                           priorityRetries: ProcessInfo.processInfo.environment["HARNESS_PRIORITY_RETRIES"] == "1",
+                           keyframePacing: keyframePacing,
+                           paceBursts: ProcessInfo.processInfo.environment["HARNESS_PACE_BURSTS"] == "1")
         sender.delegate = self
     }
 
@@ -293,7 +296,7 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
                 times.append(us)
                 enqueued.append(DispatchTime.now().uptimeNanoseconds)
                 let packet = sender.newDataPacket(payload: part)
-                if secondChance {
+                if secondChance || keyframePacing {
                     let content = classifyLivePayload(part, keyframe: keyframe)
                     packet.containsKeyframe = content.keyframe
                     packet.containsAudio = content.audio
@@ -347,6 +350,10 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func keyframeRetryCount() -> Int {
         srtlaClientQueue.sync { sender.keyframeRetryCount }
+    }
+
+    func pacingStats() -> [String: Int] {
+        srtlaClientQueue.sync { sender.pacingStats }
     }
 
     func secondChanceCount() -> Int {

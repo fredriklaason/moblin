@@ -39,6 +39,10 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private lazy var timer = SimpleTimer(queue: queue)
     private let target: UInt32
     private let latency: Int32
+    private let deliveryAware: Bool
+    private var emergency: EmergencyCut?
+    private var controllerLog: FileHandle?
+    let trackDelivery: Bool
     private let limit: EncoderLimit?
     private let mode: String
     private let frames: Int
@@ -62,6 +66,9 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         let env = ProcessInfo.processInfo.environment
         self.input = input
         folder = URL(fileURLWithPath: output).deletingLastPathComponent()
+        deliveryAware = env["HARNESS_DELIVERY_AWARE"] == "1"
+        emergency = env["HARNESS_EMERGENCY_CUT"] == "1" ? EmergencyCut() : nil
+        trackDelivery = deliveryAware || env["HARNESS_EMERGENCY_CUT"] == "1" || env["HARNESS_DELIVERY_LOG"] == "1"
         limit = EncoderLimit(env["HARNESS_ENCODER_LIMIT"] ?? "")
         mode = env["HARNESS_ABR"]!
         target = UInt32(env["HARNESS_KBPS"]!)! * 1000
@@ -82,7 +89,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         } else if mode == "rebound" {
             rebound = ReboundController(target: target, latencyMs: self.latency)
         } else if mode == "surge" {
-            rebound = ReboundController(target: target, latencyMs: self.latency, surge: true)
+            rebound = ReboundController(target: target, latencyMs: self.latency, surge: true, deliveryAware: deliveryAware)
         } else if mode == "catchup" {
             rebound = ReboundController(target: target, latencyMs: self.latency, catchUp: true)
         } else if mode == "accelerated" {
@@ -107,6 +114,19 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
 
     func start(client: SrtlaClient, stream: Stream, handshakeMs: Double) {
         self.handshakeMs = handshakeMs
+        if trackDelivery {
+            let path = folder.appendingPathComponent("controller.csv")
+            let header = "uptime_ns,delivered_bps,send_mbps,pending_ms,rtt_ms,in_flight,retries,drops,"
+                + "state,requested_bps,applied_bps,delivery_cuts,emergency_cuts\n"
+            do {
+                try Data(header.utf8).write(to: path)
+                controllerLog = try FileHandle(forWritingTo: path)
+                try controllerLog?.seekToEnd()
+            } catch {
+                stream.srtlaError(message: "Cannot start controller log: \(error)")
+                return
+            }
+        }
         if let adaptive {
             do {
                 try startAdaptive(adaptive, client: client, stream: stream)
@@ -143,11 +163,24 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             bytes = total
         }
         if let rebound {
-            let bitrate = rebound.update(ReboundSample(
+            let delivered = trackDelivery ? client.deliveredBps() : nil
+            let requested = rebound.update(ReboundSample(
                 rttMs: ReboundController.sampleRtt(stats.msRtt, tick: ticks), pendingMs: pendingMs, retransmitted: stats.pktRetransTotal,
                 dropped: stats.pktSndDropTotal, sendMbps: stats.mbpsSendRate,
-                transportBps: ticks > Int(1 / interval) ? transport : nil
+                transportBps: ticks > Int(1 / interval) ? transport : nil, deliveredBps: delivered
             ))
+            let bitrate = emergency?.update(requestedBps: requested, deliveredBps: delivered,
+                                            sendMbps: stats.mbpsSendRate, pendingMs: pendingMs,
+                                            rttMs: stats.msRtt, retransmitted: stats.pktRetransTotal,
+                                            dropped: stats.pktSndDropTotal, inFlight: stats.pktFlightSize) ?? requested
+            if let controllerLog {
+                let row: [String] = [String(DispatchTime.now().uptimeNanoseconds), delivered.map { String($0) } ?? "",
+                           String(stats.mbpsSendRate), String(pendingMs), String(stats.msRtt),
+                           String(stats.pktFlightSize), String(stats.pktRetransTotal), String(stats.pktSndDropTotal),
+                           rebound.state, String(requested), String(bitrate), String(rebound.deliveryCuts),
+                           String(emergency?.stats["cuts"] ?? 0)]
+                controllerLog.write(Data((row.joined(separator: ",") + "\n").utf8))
+            }
             requestWord.mutate { $0 = VideoTier.full.request(bitrate: UInt32(min(Int64(target), bitrate))) }
             if rebound.state == "catchup" {
                 logger.info("ABR catchup step \(rebound.catchUpSteps) to \(bitrate / 1000) kbps at tick \(ticks)")
@@ -163,6 +196,14 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             transportBitrate: transport, latency: latency,
             mbpsSendRate: stats.mbpsSendRate, relaxed: false
         ))
+    }
+
+    func controllerStats() -> [String: Int] {
+        queue.sync {
+            var result = emergency?.stats ?? [:]
+            result["deliveryCuts"] = rebound?.deliveryCuts ?? 0
+            return result
+        }
     }
 
     private func logAcceleration(_ rebound: ReboundController) {
@@ -280,6 +321,13 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             if frame.isEmpty { continue }
             try file.write(contentsOf: frame)
             srtlaClientQueue.async { stream.frame(frame, us: us, keyframe: keyframe) }
+        }
+        if trackDelivery {
+            try queue.sync {
+                timer.stop()
+                try controllerLog?.close()
+                controllerLog = nil
+            }
         }
         try file.close()
         try log.close()

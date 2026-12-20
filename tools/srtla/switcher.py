@@ -171,7 +171,9 @@ def match_runs(runs, recovery=False, grid=False, latency_sweep=False):
             route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
-        for key, label in (("priority_retries", "priority-retries"), ("gradual_rejoin", "gradual-rejoin"),
+        for key, label in (("delivery_aware", "delivery-aware"), ("emergency_cut", "emergency-cut"),
+                           ("keyframe_pacing", "keyframe-pacing"), ("pace_bursts", "pace-bursts"),
+                           ("priority_retries", "priority-retries"), ("gradual_rejoin", "gradual-rejoin"),
                            ("second_chance", "second-chance"), ("adaptive_health", "adaptive-health"),
                            ("media_recovery", "media-recovery"), ("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),
                            ("link_replay", "link-replay"), ("hybrid_keyframes", "hybrid-idr"),

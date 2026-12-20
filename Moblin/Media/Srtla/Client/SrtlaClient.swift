@@ -142,6 +142,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     var onRegistrationRefresh: ((SrtlaLinkEstimate?) -> Void)?
     private let preferConfirmedRetransmissions: Bool?
     private let estimateLinkCapacity: Bool
+    private var hasDeliveryEstimate = false
     private var groupExpiry = SrtlaGroupExpiry<ObjectIdentifier>()
     private var registrationRetry = SrtlaGroupCreationRetry(maximumAttempts: 1, initialDelay: 1)
     private var registrationTimer = SimpleTimer(queue: srtlaClientQueue)
@@ -266,6 +267,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
                 self.networkPathMonitor.start(queue: srtlaClientQueue)
             }
             self.totalByteCount = 0
+            self.hasDeliveryEstimate = false
             self.srtAckDeduplicator = .init()
             self.lostPaths = self.preferAlternateRetransmissions ? .init() : nil
             self.groupExpiry.reset()
@@ -407,6 +409,21 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     func getTotalByteCount() -> Int64 {
         srtlaClientQueue.sync {
             totalByteCount
+        }
+    }
+
+    func deliveredBps() -> Int64? {
+        srtlaClientQueue.sync {
+            guard estimateLinkCapacity, state == .running else {
+                return nil
+            }
+            let now = ContinuousClock.now
+            let estimates = remoteConnections.compactMap { $0.deliveredBps(now: now) }
+            guard !estimates.isEmpty else {
+                return hasDeliveryEstimate ? 0 : nil
+            }
+            hasDeliveryEstimate = true
+            return estimates.reduce(0, +)
         }
     }
 

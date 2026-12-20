@@ -14,6 +14,10 @@ class LabTests(unittest.TestCase):
     def test_recovery_experiments_require_compatible_modes(self):
         for flags, message in [
             (["--second-chance", "--mode", "experimental"], "requires the Swift sender"),
+            (["--delivery-aware"], "require --abr surge"),
+            (["--emergency-cut", "--abr", "fight"], "require --abr surge"),
+            (["--pace-bursts"], "requires --keyframe-pacing"),
+            (["--keyframe-pacing"], "requires --abr and the Swift sender"),
             (["--live-health"], "requires a full-frame --abr"),
             (["--priority-retries"], "requires --second-chance and --abr"),
             (["--gradual-rejoin"], "requires link health tracking"),

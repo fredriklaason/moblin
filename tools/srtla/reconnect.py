@@ -51,7 +51,7 @@ def recover(args, profiles, report, lines, transport):
         try:
             result = transport(args, "trace", profiles, None, folder)
             event.update(status="drained", sent=result["sent"], received=result["received"])
-            for key in ("rejoin_stats", "keyframe_retries", "second_chance_sent",
+            for key in ("pacing_stats", "controller_stats", "rejoin_stats", "keyframe_retries", "second_chance_sent",
                         "keyframe_stats", "paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
                         "sender_drops", "max_gap_ms", "p95_ms"):
                 if key in result:
@@ -305,6 +305,14 @@ def finish(args, profiles, report, lines):
             event["live_health"] = health
             lines.append(f"  - Live receiver flagged {health['detected']} of {health['damage']} damaged slots "
                          f"by playout, with {health['false_alarms']} false alarms and {health['waiting']} startup slots.")
+        if report.get("keyframe_pacing") and (pacing := event.get("pacing_stats")):
+            lines.append(f"  - Paced {pacing['keyframes']} keyframe bursts and {pacing.get('otherBursts', 0)} other bursts, "
+                         f"held {pacing['heldPackets']} packets, "
+                         f"maximum packet age {pacing['maxDelayMs']} ms, {pacing['deadlineReleases']} deadline releases.")
+        if report.get("delivery_aware") or report.get("emergency_cut"):
+            actions = event.get("controller_stats", {})
+            lines.append(f"  - Delivery cuts {actions.get('deliveryCuts', 0)}, emergency cuts {actions.get('cuts', 0)}, "
+                         f"emergency-limited ticks {actions.get('limitedTicks', 0)}.")
         if report.get("second_chance"):
             lines.append(f"  - Sent {event.get('second_chance_sent', 0)} second-chance retransmissions, "
                          f"including {event.get('keyframe_retries', 0)} packets from keyframe batches.")

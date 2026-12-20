@@ -400,7 +400,7 @@ def transport(args, scenario, profiles, counts, folder):
     folder.mkdir(exist_ok=True)
     source = media_source(args)
     output = folder / "received.ts"
-    for artifact in ("live-health.csv", "live-decoder.log", "hotspot-1.csv", "hotspot-2.csv", "hotspot-3.csv", "hops.csv", "setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
+    for artifact in ("controller.csv", "live-health.csv", "live-decoder.log", "hotspot-1.csv", "hotspot-2.csv", "hotspot-3.csv", "hops.csv", "setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
         (folder / artifact).unlink(missing_ok=True)
     with ExitStack() as stack:
         if args.live_health:
@@ -417,6 +417,11 @@ def transport(args, scenario, profiles, counts, folder):
         env["HARNESS_RESUME_REPAIR"] = str(int(args.resume_repair or args.paced_replay or args.capacity_replay or args.link_replay))
         env["HARNESS_GRADUAL_REJOIN"] = str(int(args.gradual_rejoin))
         env["HARNESS_PRIORITY_RETRIES"] = str(int(args.priority_retries))
+        env["HARNESS_DELIVERY_AWARE"] = str(int(args.delivery_aware))
+        env["HARNESS_DELIVERY_LOG"] = str(int(args.delivery_log))
+        env["HARNESS_KEYFRAME_PACING"] = str(int(args.keyframe_pacing))
+        env["HARNESS_PACE_BURSTS"] = str(int(args.pace_bursts))
+        env["HARNESS_EMERGENCY_CUT"] = str(int(args.emergency_cut))
         env["HARNESS_SECOND_CHANCE"] = str(int(args.second_chance))
         env["HARNESS_ADAPTIVE_HEALTH"] = str(int(args.adaptive_health))
         env["HARNESS_MEDIA_RECOVERY"] = str(int(args.media_recovery))
@@ -556,6 +561,11 @@ def main():
     registration = parser.add_mutually_exclusive_group()
     parser.add_argument("--gradual-rejoin", action="store_true", help="Limit returning paths until their probes are acknowledged")
     parser.add_argument("--priority-retries", action="store_true", help="Prioritize keyframes and audio within the retry budget")
+    parser.add_argument("--delivery-aware", action="store_true", help="Adapt Surge to acknowledged delivery under pressure")
+    parser.add_argument("--delivery-log", action="store_true", help="Log delivery feedback without enabling adaptive cuts")
+    parser.add_argument("--keyframe-pacing", action="store_true", help="Spread keyframe bursts across sender ticks")
+    parser.add_argument("--pace-bursts", action="store_true", help="Extend keyframe pacing to queues of 64 kB or more")
+    parser.add_argument("--emergency-cut", action="store_true", help="Temporarily lower video requests on rapid overload")
     parser.add_argument("--live-health", action="store_true", help="Decode received media continuously and log causal alerts")
     parser.add_argument("--hotspot-probes", action="store_true", help="Estimate Wi-Fi and upstream health using simulated echo replies")
     parser.add_argument("--second-chance", action="store_true", help="Retry overdue retransmissions within playout budget")
@@ -611,6 +621,12 @@ def main():
     args = parser.parse_args()
     if args.media_recovery and not args.recovery_keyframes:
         parser.error("--media-recovery requires --recovery-keyframes")
+    if (args.delivery_aware or args.delivery_log or args.emergency_cut) and args.abr != "surge":
+        parser.error("Delivery feedback and emergency cuts require --abr surge")
+    if args.pace_bursts and not args.keyframe_pacing:
+        parser.error("--pace-bursts requires --keyframe-pacing")
+    if args.keyframe_pacing and (not args.abr or args.mode == "experimental"):
+        parser.error("--keyframe-pacing requires --abr and the Swift sender")
     if args.live_health and (not args.abr or args.abr in ("ladder", "survival")):
         parser.error("--live-health requires a full-frame --abr encoder")
     if args.gradual_rejoin and args.mode not in ("retry", "failover", "guarded", "repair"):
@@ -745,7 +761,9 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(encoder_limit=args.encoder_limit, live_health=args.live_health, gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,
+    report = dict(delivery_aware=args.delivery_aware, delivery_log=args.delivery_log,
+                  keyframe_pacing=args.keyframe_pacing, pace_bursts=args.pace_bursts, emergency_cut=args.emergency_cut,
+                  encoder_limit=args.encoder_limit, live_health=args.live_health, gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,
                   hotspot_probes=args.hotspot_probes, second_chance=args.second_chance, adaptive_health=args.adaptive_health,
                   media_recovery=args.media_recovery, low_delay_retries=args.low_delay_retries,
                   confirmed_retries=args.confirmed_retries, early_failover=args.early_failover,

@@ -117,6 +117,113 @@ struct SrtlaLinkCapacity {
     }
 }
 
+struct SrtlaDeliveryRate {
+    private struct Send {
+        let sn: UInt32
+        let bytes: Int
+        let sentAt: ContinuousClock.Instant
+    }
+
+    private struct Delivery {
+        let at: ContinuousClock.Instant
+        let bytes: Int
+    }
+
+    private let windowMs: Int64 = 500
+    private var pending: [UInt32: Send] = [:]
+    private var sends: [Send] = []
+    private var sendsHead = 0
+    private var deliveries: [Delivery] = []
+    private var deliveriesHead = 0
+    private var deliveredBytes = 0
+    private var start: ContinuousClock.Instant?
+    private(set) var hasDelivered = false
+
+    mutating func recordSend(sn: UInt32, bytes: Int, now: ContinuousClock.Instant, rttMs: Int) {
+        if start == nil {
+            start = now
+        }
+        let send = Send(sn: sn, bytes: bytes, sentAt: now)
+        pending[sn] = send
+        sends.append(send)
+        expire(now: now, rttMs: rttMs)
+    }
+
+    @discardableResult
+    mutating func recordAck(sn: UInt32, now: ContinuousClock.Instant) -> Bool {
+        guard let send = pending.removeValue(forKey: sn) else {
+            return false
+        }
+        hasDelivered = true
+        deliveries.append(Delivery(at: now, bytes: send.bytes))
+        deliveredBytes += send.bytes
+        trimDeliveries(now: now)
+        return true
+    }
+
+    mutating func deliveredBps(now: ContinuousClock.Instant, rttMs: Int) -> Int64? {
+        expire(now: now, rttMs: rttMs)
+        trimDeliveries(now: now)
+        guard hasDelivered else {
+            guard let age = oldestPendingAgeMs(now: now), age >= max(1000, 3 * Int64(rttMs)) else {
+                return nil
+            }
+            return 0
+        }
+        guard let start else {
+            return 0
+        }
+        let spanMs = max(100, min(windowMs, start.duration(to: now).milliseconds))
+        return Int64(deliveredBytes) * 8 * 1000 / spanMs
+    }
+
+    private mutating func oldestPendingAgeMs(now: ContinuousClock.Instant) -> Int64? {
+        skipSettledSends()
+        guard sendsHead < sends.count else {
+            return nil
+        }
+        return sends[sendsHead].sentAt.duration(to: now).milliseconds
+    }
+
+    private mutating func skipSettledSends() {
+        while sendsHead < sends.count, pending[sends[sendsHead].sn]?.sentAt != sends[sendsHead].sentAt {
+            sendsHead += 1
+        }
+        if sendsHead > 1024, sendsHead * 2 > sends.count {
+            sends.removeFirst(sendsHead)
+            sendsHead = 0
+        }
+    }
+
+    private mutating func expire(now: ContinuousClock.Instant, rttMs: Int) {
+        let horizonMs = max(2000, 4 * Int64(rttMs))
+        skipSettledSends()
+        while sendsHead < sends.count, sends.count - sendsHead > 8192
+            || sends[sendsHead].sentAt.duration(to: now).milliseconds > horizonMs
+        {
+            let send = sends[sendsHead]
+            if pending[send.sn]?.sentAt == send.sentAt {
+                pending.removeValue(forKey: send.sn)
+            }
+            sendsHead += 1
+            skipSettledSends()
+        }
+    }
+
+    private mutating func trimDeliveries(now: ContinuousClock.Instant) {
+        while deliveriesHead < deliveries.count,
+              deliveries[deliveriesHead].at.duration(to: now).milliseconds >= windowMs
+        {
+            deliveredBytes -= deliveries[deliveriesHead].bytes
+            deliveriesHead += 1
+        }
+        if deliveriesHead > 256, deliveriesHead * 2 > deliveries.count {
+            deliveries.removeFirst(deliveriesHead)
+            deliveriesHead = 0
+        }
+    }
+}
+
 struct SrtlaRegistrationRefresh {
     private var last: ContinuousClock.Instant?
 
@@ -488,6 +595,7 @@ class RemoteConnection: @unchecked Sendable {
     var rapidRegistration = false
     var estimateCapacity = false
     private var capacity = SrtlaLinkCapacity()
+    private var delivery = SrtlaDeliveryRate()
     private var registrationStatus = SrtlaRegistrationStatus()
     private var adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh()
     private var refreshTimer: SimpleTimer?
@@ -743,6 +851,16 @@ class RemoteConnection: @unchecked Sendable {
             windowSize += windowIncrement - 1
         }
         windowSize = min(windowSize + 1, windowMaximum * windowMultiply)
+        if estimateCapacity {
+            delivery.recordAck(sn: sn, now: .now)
+        }
+    }
+
+    func deliveredBps(now: ContinuousClock.Instant) -> Int64? {
+        guard estimateCapacity else {
+            return nil
+        }
+        return delivery.deliveredBps(now: now, rttMs: rtt)
     }
 
     func capacityEstimate(now: ContinuousClock.Instant) -> SrtlaLinkEstimate? {
@@ -805,6 +923,7 @@ class RemoteConnection: @unchecked Sendable {
             windowSize = windowDefault * windowMultiply
             if estimateCapacity {
                 capacity = SrtlaLinkCapacity()
+                delivery = SrtlaDeliveryRate()
             }
             if adaptiveHealth != nil {
                 adaptiveHealth = SrtlaAdaptiveLinkHealth(now: .now)
@@ -859,6 +978,9 @@ class RemoteConnection: @unchecked Sendable {
             let sn = getSrtSequenceNumber(packet: packet)
             packetsInFlight.insert(sn)
             rejoin?.recordSend(sn: sn, now: .now)
+            if estimateCapacity, !isSrtRetransmittedDataPacket(packet: packet) {
+                delivery.recordSend(sn: sn, bytes: packet.count, now: .now, rttMs: rtt)
+            }
             var numberOfMpegTsPackets = (packet.count - 16) / MpegTsPacket.size
             if packetPadding, numberOfMpegTsPackets < mpegtsPacketsPerPacket {
                 var paddedPacket = packet

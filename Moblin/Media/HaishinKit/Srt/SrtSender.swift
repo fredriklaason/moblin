@@ -698,6 +698,139 @@ final class SrtRepairMonitor {
     }
 }
 
+struct SrtKeyframePacingStats: Equatable {
+    var keyframes = 0
+    var otherBursts = 0
+    var heldTicks = 0
+    var heldPackets = 0
+    var deadlineReleases = 0
+    var maxDelayMs = 0
+    var rateKbps = 0
+
+    var dictionary: [String: Int] {
+        [
+            "keyframes": keyframes,
+            "otherBursts": otherBursts,
+            "heldTicks": heldTicks,
+            "heldPackets": heldPackets,
+            "deadlineReleases": deadlineReleases,
+            "maxDelayMs": maxDelayMs,
+            "rateKbps": rateKbps,
+        ]
+    }
+}
+
+struct SrtKeyframePacer {
+    static let minimumRateBps = 10_000_000.0
+    static let offeredRateMultiplier = 1.5
+    static let burstBytes = 32000.0
+    static let maximumHoldUs: Int64 = 200_000
+    let holdBudgetUs: Int64
+    private let paceBursts: Bool
+    private var tokens = burstBytes
+    private var lastRefill: ContinuousClock.Instant?
+    private var offeredBps = 0.0
+    private var offeredBytes = 0
+    private var offeredStart: ContinuousClock.Instant?
+    private(set) var queuedKeyframes = 0
+    private(set) var queuedBytes = 0
+    private(set) var isActive = false
+    private var heldThrough: UInt32?
+    private(set) var stats = SrtKeyframePacingStats()
+
+    init(latencyMs: UInt16, paceBursts: Bool = false) {
+        self.paceBursts = paceBursts
+        holdBudgetUs = min(Self.maximumHoldUs, Int64(latencyMs) * 1000 / 4)
+    }
+
+    var rateBps: Double {
+        max(Self.minimumRateBps, Self.offeredRateMultiplier * offeredBps)
+    }
+
+    mutating func enqueued(bytes: Int, keyframe: Bool, now: ContinuousClock.Instant) {
+        queuedBytes += bytes
+        if keyframe {
+            queuedKeyframes += 1
+            if !isActive {
+                isActive = true
+                stats.keyframes += 1
+            }
+        } else if paceBursts, !isActive, queuedBytes >= 64_000 {
+            isActive = true
+            stats.otherBursts += 1
+        }
+        guard let offeredStart else {
+            self.offeredStart = now
+            offeredBytes = bytes
+            return
+        }
+        offeredBytes += bytes
+        let elapsed = offeredStart.duration(to: now).seconds
+        guard elapsed >= 0.5 else {
+            return
+        }
+        let rate = Double(8 * offeredBytes) / elapsed
+        offeredBps = offeredBps == 0 ? rate : 0.7 * offeredBps + 0.3 * rate
+        self.offeredStart = now
+        offeredBytes = 0
+        stats.rateKbps = Int(rateBps / 1000)
+    }
+
+    mutating func dequeued(bytes: Int, keyframe: Bool) {
+        queuedBytes = max(0, queuedBytes - bytes)
+        if keyframe {
+            queuedKeyframes = max(0, queuedKeyframes - 1)
+        }
+    }
+
+    mutating func refill(now: ContinuousClock.Instant) {
+        if let lastRefill {
+            guard lastRefill < now else {
+                return
+            }
+            tokens = min(Self.burstBytes, tokens + rateBps / 8 * lastRefill.duration(to: now).seconds)
+        }
+        lastRefill = now
+        if isActive, queuedKeyframes == 0, Double(queuedBytes) <= Self.burstBytes {
+            isActive = false
+            heldThrough = nil
+        }
+    }
+
+    mutating func retransmitted(bytes: Int) {
+        tokens = max(0, tokens - Double(bytes))
+    }
+
+    mutating func mayRelease(bytes: Int, ageUs: Int64, sequenceNumber: UInt32, queued: Int) -> Bool {
+        guard isActive else {
+            tokens = max(0, tokens - Double(bytes))
+            return true
+        }
+        if tokens >= Double(bytes) {
+            tokens -= Double(bytes)
+        } else if ageUs >= holdBudgetUs {
+            tokens = 0
+            stats.deadlineReleases += 1
+        } else {
+            hold(sequenceNumber: sequenceNumber, queued: queued)
+            return false
+        }
+        stats.maxDelayMs = max(stats.maxDelayMs, Int(ageUs / 1000))
+        return true
+    }
+
+    private mutating func hold(sequenceNumber: UInt32, queued: Int) {
+        let tail = sequenceNumber &+ UInt32(max(0, queued - 1))
+        stats.heldTicks += 1
+        if let heldThrough, Int32(bitPattern: heldThrough &- sequenceNumber) >= 0 {
+            stats.heldPackets += max(0, Int(Int32(bitPattern: tail &- heldThrough)))
+        } else {
+            stats.heldPackets += queued
+        }
+        heldThrough = tail
+    }
+}
+
 class SrtSender: @unchecked Sendable {
     weak var delegate: (any SrtSenderDelegate)?
     private var nextSequenceNumber: UInt32 = .random(in: 0 ..< 10000)
@@ -751,6 +884,10 @@ class SrtSender: @unchecked Sendable {
     private var priorityRetryPolicy = SrtPriorityRetry()
     private var prioritySequenceNumbersToRetransmit: OrderedSet<UInt32> = []
     private(set) var keyframeRetryCount = 0
+    private var keyframePacer: SrtKeyframePacer?
+    var pacingStats: [String: Int] {
+        (keyframePacer?.stats ?? SrtKeyframePacingStats()).dictionary
+    }
 
     init(streamId: String?,
          latency: UInt16,
@@ -761,8 +898,11 @@ class SrtSender: @unchecked Sendable {
          bandwidthAware: Bool = false,
          capacityReplay: Bool = false,
          secondChance: Bool = false,
-         priorityRetries: Bool = false)
+         priorityRetries: Bool = false,
+         keyframePacing: Bool = false,
+         paceBursts: Bool = false)
     {
+        keyframePacer = keyframePacing ? SrtKeyframePacer(latencyMs: latency, paceBursts: paceBursts) : nil
         self.secondChance = secondChance
         self.priorityRetries = priorityRetries
         self.capacityReplay = capacityReplay
@@ -819,6 +959,7 @@ class SrtSender: @unchecked Sendable {
                          timestamp: clock.timestamp(now: now),
                          destinationSrtSocketId: peerDestinationSrtSocketId)
         packetsToSend.append(packet)
+        keyframePacer?.enqueued(bytes: packet.data.count, keyframe: packet.containsKeyframe, now: now)
     }
 
     func send(now: ContinuousClock.Instant) {
@@ -993,6 +1134,7 @@ class SrtSender: @unchecked Sendable {
                 keyframeRetryCount += 1
             }
             pktRetransTotal += 1
+            keyframePacer?.retransmitted(bytes: packet.data.count)
             outputPacket(packet: packet.data)
             return true
         }
@@ -1056,6 +1198,7 @@ class SrtSender: @unchecked Sendable {
               packet.createdAt.duration(to: now) > packetsToSendDropThreshold
         {
             packetsToSend.removeFirst()
+            keyframePacer?.dequeued(bytes: packet.data.count, keyframe: packet.containsKeyframe)
             pktSndDropTotal += 1
         }
     }
@@ -1082,6 +1225,7 @@ class SrtSender: @unchecked Sendable {
             return
         }
         latestOutputPacketsTime = now
+        keyframePacer?.refill(now: now)
         var numberOfPacketsToSend = numberOfPacketsToRetransmit() + packetsToSend.count
         numberOfPacketsToSend = max(numberOfPacketsToSend / 10, min(numberOfPacketsToSend, 10))
         var numberOfRetransmittedPackets = 0
@@ -1103,12 +1247,32 @@ class SrtSender: @unchecked Sendable {
                     continue
                 }
             }
+            if keyframePacer != nil {
+                guard let packet = packetsToSend.first, releasePaced(packet: packet, now: now) else {
+                    break
+                }
+                packetsToSend.removeFirst()
+                sendPacket(packet: packet)
+                continue
+            }
             guard let packet = packetsToSend.popFirst() else {
                 break
             }
             sendPacket(packet: packet)
         }
         updatePerformanceData()
+    }
+
+    private func releasePaced(packet: SrtDataPacket, now: ContinuousClock.Instant) -> Bool {
+        guard keyframePacer?.mayRelease(bytes: packet.data.count,
+                                        ageUs: packet.createdAt.duration(to: now).microseconds,
+                                        sequenceNumber: packet.sequenceNumber,
+                                        queued: packetsToSend.count) ?? true
+        else {
+            return false
+        }
+        keyframePacer?.dequeued(bytes: packet.data.count, keyframe: packet.containsKeyframe)
+        return true
     }
 
     private func retransmitPacketIfNeeded(sequenceNumbers: inout OrderedSet<UInt32>,
@@ -1142,6 +1306,7 @@ class SrtSender: @unchecked Sendable {
                 }
             }
             pktRetransTotal += 1
+            keyframePacer?.retransmitted(bytes: packet.data.count)
             outputPacket(packet: packet.data)
             return true
         }
