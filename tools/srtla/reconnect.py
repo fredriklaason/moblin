@@ -6,6 +6,7 @@ import time
 from collections import Counter
 
 from hotspot import replay as replay_hotspot
+from live_health import score_live
 from switcher import recovery_switches
 
 
@@ -299,6 +300,11 @@ def finish(args, profiles, report, lines):
                 lines.append(f"  - {guard['high_rate_bad_frames'] / 30:.2f} s of damaged live A/V in bins at or above "
                              f"2000 kbps. A simulated decoder guard would add {guard['additional_clip_frames'] / 30:.2f} s "
                              f"of clips and leave {guard['unverified_live_frames'] / 30:.2f} s of damaged live A/V.")
+        if report.get("live_health") and "verified_ranges" in event:
+            health = score_live(folder, event)
+            event["live_health"] = health
+            lines.append(f"  - Live receiver flagged {health['detected']} of {health['damage']} damaged slots "
+                         f"by playout, with {health['false_alarms']} false alarms and {health['waiting']} startup slots.")
         if report.get("second_chance"):
             lines.append(f"  - Sent {event.get('second_chance_sent', 0)} second-chance retransmissions, "
                          f"including {event.get('keyframe_retries', 0)} packets from keyframe batches.")

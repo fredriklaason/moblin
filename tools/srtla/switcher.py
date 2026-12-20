@@ -181,6 +181,8 @@ def match_runs(runs, recovery=False, grid=False, latency_sweep=False):
                            ("recover_group", "recover-group")):
             if report.get(key):
                 mode += "+" + label
+        if limit := report.get("encoder_limit"):
+            mode += "+encoder-limit-" + "-".join(map(str, limit))
         if report.get("confirmed_retries") is not None:
             mode += "+confirmed-retries" if report["confirmed_retries"] else "+unrestricted-retries"
         if report.get("low_delay_retries"):

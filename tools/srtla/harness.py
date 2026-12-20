@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import heapq
 import json
+import math
 import os
 import signal
 import random
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from field import credits
 from hotspot import replay as replay_hotspot
+from live_health import monitor
 from packets import PacketTrace, missing_evidence
 from radio import Direction, Tether, TetherDirection, read_trace, roam
 from quality import compare, availability, measure_tone
@@ -398,9 +400,11 @@ def transport(args, scenario, profiles, counts, folder):
     folder.mkdir(exist_ok=True)
     source = media_source(args)
     output = folder / "received.ts"
-    for artifact in ("hotspot-1.csv", "hotspot-2.csv", "hotspot-3.csv", "hops.csv", "setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
+    for artifact in ("live-health.csv", "live-decoder.log", "hotspot-1.csv", "hotspot-2.csv", "hotspot-3.csv", "hops.csv", "setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
         (folder / artifact).unlink(missing_ok=True)
     with ExitStack() as stack:
+        if args.live_health:
+            stack.enter_context(monitor(folder, HERE / ".build/health"))
         links = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(len(profiles) or 2)]
         for link in links:
             link.bind((HOST, 0))
@@ -433,6 +437,7 @@ def transport(args, scenario, profiles, counts, folder):
         if args.reconnect:
             env.update(HARNESS_RECOVERY="1", HARNESS_EPOCH=str(args.epoch))
         if args.abr:
+            env["HARNESS_ENCODER_LIMIT"] = ",".join(map(str, args.encoder_limit or []))
             env.update(HARNESS_ABR=args.abr, HARNESS_KBPS=str(args.video_kbps), HARNESS_SECONDS=str(args.seconds),
                        HARNESS_ENCODER=str(HERE / ".build/encode"))
         if args.receiver.endswith("patched"):
@@ -551,6 +556,7 @@ def main():
     registration = parser.add_mutually_exclusive_group()
     parser.add_argument("--gradual-rejoin", action="store_true", help="Limit returning paths until their probes are acknowledged")
     parser.add_argument("--priority-retries", action="store_true", help="Prioritize keyframes and audio within the retry budget")
+    parser.add_argument("--live-health", action="store_true", help="Decode received media continuously and log causal alerts")
     parser.add_argument("--hotspot-probes", action="store_true", help="Estimate Wi-Fi and upstream health using simulated echo replies")
     parser.add_argument("--second-chance", action="store_true", help="Retry overdue retransmissions within playout budget")
     parser.add_argument("--adaptive-health", action="store_true", help="Score path loss, RTT variation and silence")
@@ -592,6 +598,8 @@ def main():
     parser.add_argument("--video", type=Path, help="Local video for a frame-paced route")
     parser.add_argument("--reference", type=Path, help="Reuse a lossless reference.mkv from a live run")
     parser.add_argument("--audio-kbps", type=int, help="AAC tone target for generated street fixtures (default 128)")
+    parser.add_argument("--encoder-limit", nargs=3, metavar=("START", "STOP", "KBPS"),
+                        help="Diagnostic video ceiling in a fixed source-time interval, in seconds")
     parser.add_argument("--video-kbps", type=int, default=3200)
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--latency", type=int, default=1000)
@@ -603,6 +611,8 @@ def main():
     args = parser.parse_args()
     if args.media_recovery and not args.recovery_keyframes:
         parser.error("--media-recovery requires --recovery-keyframes")
+    if args.live_health and (not args.abr or args.abr in ("ladder", "survival")):
+        parser.error("--live-health requires a full-frame --abr encoder")
     if args.gradual_rejoin and args.mode not in ("retry", "failover", "guarded", "repair"):
         parser.error("--gradual-rejoin requires link health tracking")
     if args.priority_retries and not (args.second_chance and args.abr):
@@ -656,6 +666,16 @@ def main():
         parser.error("--video requires an existing local file outside the source.ts output and an IRL route")
     if args.seconds is None:
         args.seconds = 300 if args.soak else 24 if paced else 6
+    if args.encoder_limit:
+        try:
+            start, stop, rate = args.encoder_limit
+            first, end = [math.ceil(round(float(t) * 30, 6)) for t in (start, stop)]
+            rate = int(rate)
+        except (OverflowError, ValueError):
+            parser.error("--encoder-limit requires start and stop seconds and an integer rate")
+        if not args.abr or args.abr in ("ladder", "survival") or not 0 <= first < end <= args.seconds * 30 or not 500 <= rate <= args.video_kbps:
+            parser.error("--encoder-limit needs full-frame --abr, a valid interval and 500 kbps through the target")
+        args.encoder_limit = [first, end, rate]
     if args.expire_group is not None and not 0 < args.expire_group < args.seconds:
         parser.error("--expire-group must be inside the trace")
     if not 500 <= args.video_kbps <= 15000 or (not paced and args.video_kbps != 3200):
@@ -725,7 +745,7 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,
+    report = dict(encoder_limit=args.encoder_limit, live_health=args.live_health, gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,
                   hotspot_probes=args.hotspot_probes, second_chance=args.second_chance, adaptive_health=args.adaptive_health,
                   media_recovery=args.media_recovery, low_delay_retries=args.low_delay_retries,
                   confirmed_retries=args.confirmed_retries, early_failover=args.early_failover,

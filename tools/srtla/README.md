@@ -1032,6 +1032,77 @@ target, rebind schedule and route for each comparison. Priority mode also
 changes the retry budget, scan depth and timing, so the comparison measures
 the entire policy. Use `compare_recovery.py --latency-sweep` for paired seeds.
 
+### Measuring a partial recovery
+
+The walk contains two different events. At 11.3 s the hotspot gets
+cellular service again. At 14.3 s all paths are down. The usual rebind
+check extends until the next address change at 15.6 s. To compare the
+three seconds of partial service even when an experiment removes the
+11.3 s address change, use the same source-time interval on every run.
+
+Start with the walking command above and add `--second-chance`,
+`--confirmed-retries` and `--live-health`. Save each variant separately.
+For a control without address rotation, remove only the 11.3 s entry from
+`--rebind`. Keep the loss and queue samples. To isolate uplink capacity,
+change only `up_mbps` for `hotspot` at 11.3 and 12 s to 8. To test keyframe
+frequency, change `--keyframe-seconds` to 1. To test traffic pressure,
+compare a 3000 kbps whole-run target with these optional limits on an
+8000 kbps run, one per run.
+
+- `--encoder-limit 10.7 13.5 2000` caps the requested video rate from
+  hotspot loss until the next cellular slowdown.
+- `--encoder-limit 11.3 13.5 2000` starts the same cap when service returns.
+
+The cap applies to full-frame live encoding, from the first source frame
+at or after the start up to but excluding the stop. It never raises a
+request or changes controller parameters. Actual TS rate can exceed the
+video cap because of frame bursts, audio and mux overhead. The cap uses
+known event timing as a diagnostic control. It cannot predict an outage.
+
+```sh
+python3 recovery_window.py --start 11.3 --end 14.3 "$out" > "$out/window.csv"
+```
+
+Pass additional run directories to compare them. This tool accepts one
+drained attempt per run and requires full encoder coverage of the window.
+It preserves the 200 ms delivery-gap breaks in `verified_ranges`. A
+sustained return requires 30 consecutive verified picture and audio slots
+inside the window. A usable keyframe matches the reference and leaves
+space for a second of frames. Subsequent frames can still be damaged.
+With `--packets`, unrepaired counts use the time of the first send at
+the relay. Overflow is a subset whose first send hit a full queue.
+Columns prefixed with `session_` describe the entire receiver run.
+
+### Live receiver alerts
+
+`--live-health` starts a single-threaded FFmpeg decoder in parallel with
+the stream. It consumes only the growing received TS. It writes decisions
+as they occur to `live-health.csv` in the attempt or scenario directory.
+The decoder uses the harness's 30 fps H.264 and AAC layout. The monitor
+observes picture timestamps, corrupt packets, decoder errors, a 32×18
+luma thumbnail and mono audio RMS. It needs no reference or test tone.
+It sends no feedback to the sender and makes no scene changes.
+
+- `uptime_ns` records when the observation was processed. `pts_us` and
+  `duration_us` describe the media. A negative value means unavailable.
+- `video` rows carry mean absolute luma change and `audio` rows carry RMS
+  in signed 16-bit units. The low flag bit marks a keyframe and the next
+  bit marks damage. `error` identifies video (1) or audio (2).
+- `clock` records state changes even when packets stop. A track stalled
+  for 200 ms raises an alert. Suspected prediction damage persists until
+  a clean keyframe. Four near-identical pictures after motion or 40 ms
+  of abrupt silence after louder audio also raise alerts. A stationary
+  camera or a muted microphone can produce genuine stillness or silence.
+
+For `--reconnect`, `live_health` in each attempt scores the latest state
+available at each 30 fps deadline relative to first delivery. Startup
+slots before the first decoder event count as waiting and raise no alarm.
+Scoring uses verified picture and tone only after capture. It never moves
+an alert back to an earlier media timestamp. The median video delay is
+the observation time relative to that nominal playout clock. It includes
+demux buffering, delivery variation, decoding and local polling. The
+first and last frames can depend on the muxer and final decoder flush.
+
 ### Receiver-only checks
 
 Use the received stream on its own for offline diagnosis. The default

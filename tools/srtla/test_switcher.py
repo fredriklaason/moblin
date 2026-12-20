@@ -173,6 +173,7 @@ class MatchedRunsTests(unittest.TestCase):
         for i, options in enumerate([{}, {"confirmed_retries": True}, {"early_failover": True},
                                      {"low_delay_retries": True}, {"second_chance": True},
                                      {"gradual_rejoin": True}, {"second_chance": True, "priority_retries": True},
+                                     {"encoder_limit": [321, 405, 2000]}, {"encoder_limit": [339, 405, 2000]},
                                      {"adaptive_health": True}, {"media_recovery": True},
                                      {"link_replay": True}, {"link_replay": True, "confirmed_retries": False}]):
             folder = self.capture(str(i), "surge", 29)
@@ -181,7 +182,7 @@ class MatchedRunsTests(unittest.TestCase):
             report.update(rapid_registration=True, **options)
             config.write_text(json.dumps(report))
             folders.append(folder)
-        self.assertEqual(len(set(match_runs(folders).values())), 11)
+        self.assertEqual(len(set(match_runs(folders).values())), 13)
 
     def recovery(self, name, seed, sizes, delay=5):
         folder = self.capture(name, "surge", seed)

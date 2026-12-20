@@ -1,5 +1,28 @@
 import Foundation
 
+struct EncoderLimit {
+    let frames: Range<Int>
+    let kbps: UInt32
+
+    init?(_ specification: String) {
+        let parts = specification.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 3, let first = Int(parts[0]), let stop = Int(parts[1]),
+              first >= 0, first < stop, let rate = UInt32(parts[2]), (500 ... 15000).contains(rate)
+        else {
+            return nil
+        }
+        frames = first ..< stop
+        kbps = rate
+    }
+
+    func apply(_ word: UInt32, frame: Int) -> UInt32 {
+        guard frames.contains(frame), word >> 24 == VideoTier.full.rawValue else {
+            return word
+        }
+        return min(word, kbps)
+    }
+}
+
 struct HandshakeRtt {
     static func sample(reported: Double, handshakeMs: Double, tick: Int) -> Double {
         guard tick <= 5, handshakeMs >= 300 else {
@@ -16,6 +39,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private lazy var timer = SimpleTimer(queue: queue)
     private let target: UInt32
     private let latency: Int32
+    private let limit: EncoderLimit?
     private let mode: String
     private let frames: Int
     private let input: String
@@ -38,6 +62,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         let env = ProcessInfo.processInfo.environment
         self.input = input
         folder = URL(fileURLWithPath: output).deletingLastPathComponent()
+        limit = EncoderLimit(env["HARNESS_ENCODER_LIMIT"] ?? "")
         mode = env["HARNESS_ABR"]!
         target = UInt32(env["HARNESS_KBPS"]!)! * 1000
         frames = Int(env["HARNESS_SECONDS"]!)! * 30
@@ -229,7 +254,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             let deadline = start + .microseconds((i - first) * 1_000_000 / 30)
             let delay = clock.now.duration(to: deadline).microseconds
             if delay > 0 { Thread.sleep(forTimeInterval: Double(delay) / 1e6) }
-            let word = requestWord.value
+            let targetWord = requestWord.value
+            let word = limit?.apply(targetWord, frame: i) ?? targetWord
             let kbps = word & 0x00FF_FFFF
             let video = word >> 24 != VideoTier.audio.rawValue
             let requested = video && recoveryKeyframe.mutate { pending in

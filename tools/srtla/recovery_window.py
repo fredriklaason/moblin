@@ -1,0 +1,68 @@
+import argparse
+import csv
+import json
+import math
+import sys
+from pathlib import Path
+
+from live_health import score_live
+from reconnect import unrepaired_packets
+
+
+def window_stats(attempt, start, end):
+    runs = [(max(a, start), min(b, end)) for a, b in attempt["verified_ranges"] if a < end and b > start]
+    keys = [k for k in attempt["keyframes"] if start <= k < end]
+    matched = set(keys).intersection(attempt["verified_video_keyframes"])
+    best = max((b - a for a, b in runs), default=0)
+    return dict(verified_frames=sum(b - a for a, b in runs), longest_run=best, sustained=int(best >= 30),
+                first_sustained_frame=next((a for a, b in runs if b - a >= 30), None),
+                keyframes=len(keys), matched_keys=len(matched),
+                usable_keys=sum(k + 30 <= end for k in matched))
+
+
+def analyze(folder, start_s, end_s):
+    report = json.loads((folder / "recovery.json").read_text())
+    start, end = (math.ceil(round(t * 30, 6)) for t in (start_s, end_s))
+    if not 0 <= start < end <= report["seconds"] * 30:
+        raise ValueError(f"{folder} has no such time window")
+    if len(report["attempts"]) != 1:
+        raise ValueError(f"{folder} needs a single uninterrupted session")
+    attempt, = report["attempts"]
+    if "verified_ranges" not in attempt or attempt["status"] != "drained":
+        raise ValueError(f"{folder} has no complete verification")
+    path = folder / attempt["folder"]
+    with (path / "bitrate.csv").open() as source:
+        rows = [r for r in csv.DictReader(source) if start <= int(r["frame"]) < end]
+    if len(rows) != end - start:
+        raise ValueError(f"{folder} has incomplete encoder coverage")
+    result = dict(run=folder.name, seed=report["seed"], latency_ms=report["latency_ms"],
+                  start_frame=start, stop_frame=end, initial_kbps=int(rows[0]["target_kbps"]),
+                  encoded_kbps=round(0.24 * sum(int(r["ts_bytes"]) for r in rows) / len(rows)),
+                  **window_stats(attempt, start, end))
+    lost = unrepaired_packets(path, start_s, end_s)
+    if lost is not None:
+        result.update(unrepaired=len(lost), overflow=sum(p["drop"] == "overflow" for p in lost),
+                      never_retried=sum(not p["retries"] for p in lost))
+    if report.get("live_health"):
+        health = score_live(path, attempt)
+        result.update({f"session_{key}": value for key, value in health.items()})
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Measure the same source-time window across reconnect runs")
+    parser.add_argument("runs", type=Path, nargs="+")
+    parser.add_argument("--start", type=float, required=True)
+    parser.add_argument("--end", type=float, required=True)
+    args = parser.parse_args()
+    try:
+        results = [analyze(folder, args.start, args.end) for folder in args.runs]
+    except (OSError, ValueError, KeyError) as exc:
+        parser.error(str(exc))
+    writer = csv.DictWriter(sys.stdout, fieldnames=list(dict.fromkeys(k for row in results for k in row)))
+    writer.writeheader()
+    writer.writerows(results)
+
+
+if __name__ == "__main__":
+    main()
