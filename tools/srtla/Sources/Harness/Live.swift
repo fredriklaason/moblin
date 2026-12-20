@@ -41,6 +41,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private let latency: Int32
     private let deliveryAware: Bool
     private let adaptivePacing: Bool
+    private var hybridPacing: HybridPacing?
     private let restorePeak: Bool
     private var emergency: EmergencyCut?
     private var controllerLog: FileHandle?
@@ -71,6 +72,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         deliveryAware = env["HARNESS_DELIVERY_AWARE"] == "1"
         adaptivePacing = env["HARNESS_ADAPTIVE_PACING"] == "1"
         restorePeak = env["HARNESS_RESTORE_PEAK"] == "1"
+        hybridPacing = env["HARNESS_HYBRID_PACING"] == "1" ? HybridPacing() : nil
         if env["HARNESS_EMERGENCY_CUT"] == "1" {
             emergency = EmergencyCut(fastRelease: env["HARNESS_FAST_RELEASE"] == "1")
         }
@@ -96,7 +98,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         } else if mode == "rebound" {
             rebound = ReboundController(target: target, latencyMs: self.latency)
         } else if mode == "surge" {
-            rebound = ReboundController(target: target, latencyMs: self.latency, surge: true, deliveryAware: deliveryAware)
+            rebound = ReboundController(target: target, latencyMs: self.latency, surge: true, deliveryAware: deliveryAware,
+                                         capacityProbe: env["HARNESS_CAPACITY_PROBE"] == "1")
         } else if mode == "catchup" {
             rebound = ReboundController(target: target, latencyMs: self.latency, catchUp: true)
         } else if mode == "accelerated" {
@@ -125,7 +128,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             let path = folder.appendingPathComponent("controller.csv")
             let header = "uptime_ns,delivered_bps,send_mbps,pending_ms,rtt_ms,in_flight,retries,drops,"
                 + "state,requested_bps,applied_bps,delivery_cuts,emergency_cuts,"
-                + "fast_steps,restore_steps,pacing_kbps,hold_budget_ms,deadline_releases\n"
+                + "fast_steps,restore_steps,pacing_kbps,hold_budget_ms,deadline_releases,"
+                + "adaptive_active,smooth_releases,probe_steps,probe_backoffs\n"
             do {
                 try Data(header.utf8).write(to: path)
                 controllerLog = try FileHandle(forWritingTo: path)
@@ -172,8 +176,12 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         }
         if let rebound {
             let delivered = trackDelivery ? client.deliveredBps() : nil
+            let active = hybridPacing?.update(deliveredBps: delivered, sendMbps: stats.mbpsSendRate,
+                                               pendingMs: pendingMs, rttMs: stats.msRtt,
+                                               retransmitted: stats.pktRetransTotal,
+                                               dropped: stats.pktSndDropTotal) ?? adaptivePacing
             let pacing = adaptivePacing ? stream.updatePacing(deliveredBps: delivered, sendMbps: stats.mbpsSendRate,
-                                                              pendingMs: pendingMs, rttMs: stats.msRtt) : nil
+                                                              pendingMs: pendingMs, rttMs: stats.msRtt, enabled: active) : nil
             let requested = rebound.update(ReboundSample(
                 rttMs: ReboundController.sampleRtt(stats.msRtt, tick: ticks), pendingMs: pendingMs, retransmitted: stats.pktRetransTotal,
                 dropped: stats.pktSndDropTotal, sendMbps: stats.mbpsSendRate,
@@ -196,6 +204,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
                 for key in ["rateKbps", "holdBudgetMs", "deadlineReleases"] {
                     row.append(pacing?[key].map { String($0) } ?? "")
                 }
+                row += [active ? "1" : "0", pacing?["smoothReleases"].map { String($0) } ?? "",
+                        String(rebound.probeSteps), String(rebound.probeBackoffs)]
                 controllerLog.write(Data((row.joined(separator: ",") + "\n").utf8))
             }
             requestWord.mutate { $0 = VideoTier.full.request(bitrate: UInt32(min(Int64(target), bitrate))) }
@@ -220,6 +230,11 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             var result = emergency?.stats ?? [:]
             result["deliveryCuts"] = rebound?.deliveryCuts ?? 0
             result["restoreSteps"] = rebound?.restoreSteps ?? 0
+            result["probeSteps"] = rebound?.probeSteps ?? 0
+            result["probeBackoffs"] = rebound?.probeBackoffs ?? 0
+            if let hybridPacing {
+                result.merge(hybridPacing.stats) { _, value in value }
+            }
             return result
         }
     }

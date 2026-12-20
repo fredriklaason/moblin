@@ -54,14 +54,25 @@ final class ReboundController {
     private(set) var accelerations = 0
     private(set) var overshoots = 0
     private(set) var lastAcceleration: (from: Int64, to: Int64, evidence: Int)?
+    private let capacityProbe: Bool
+    private(set) var probeSteps = 0
+    private(set) var probeBackoffs = 0
+    private var probeTicks = 0
+    private var probeEvidence = 0
+    private var probeAge = 0
+    private var probeFrom: Int64 = 0
+    private var probeFailed: Int64 = 0
+    private var recentBackoffs = 0
 
     private var tracksCollapse: Bool {
         surge || accelerated
     }
 
     init(target: UInt32, latencyMs: Int32, start: Int64 = adaptiveBitrateStart, surge: Bool = false,
-         accelerated: Bool = false, catchUp: Bool = false, deliveryAware: Bool = false)
+         accelerated: Bool = false, catchUp: Bool = false, deliveryAware: Bool = false,
+         capacityProbe: Bool = false)
     {
+        self.capacityProbe = capacityProbe
         self.deliveryAware = deliveryAware
         self.target = Int64(target)
         self.latencyMs = Double(max(latencyMs, 100))
@@ -79,14 +90,67 @@ final class ReboundController {
         restoreGoal = max(restoreGoal, bitrate, collapsePeak)
         restoreTicks = 50
         restoreEvidence = 0
+        guard capacityProbe else { return }
+        probeTicks = 75
+        probeEvidence = 0
+        probeFrom = 0
+        probeFailed = 0
+        recentBackoffs = 0
     }
 
     private func trackRestoration(_ sample: ReboundSample, quiet: Bool, backlog: Double) {
-        guard restoreTicks > 0 else { return }
+        guard restoreTicks > 0 || probeTicks > 0 else { return }
         let healthy = quiet && backlog < min(110, latencyMs * 0.1)
             && sample.rttMs < baseRtt + max(60, baseRtt * 0.5)
             && (sample.deliveredBps ?? 0) >= bitrate * 7 / 10
-        restoreEvidence = healthy ? restoreEvidence + 1 : 0
+        restoreEvidence = healthy && restoreTicks > 0 ? restoreEvidence + 1 : 0
+        probeEvidence = healthy && probeTicks > 0 ? probeEvidence + 1 : 0
+    }
+
+    private var rttTicks: Int {
+        Int((max(smoothRtt, baseRtt) / 1000 / Self.interval).rounded(.up))
+    }
+
+    private func ageProbe() {
+        probeAge += 1
+        if probeFrom > 0, probeAge > max(5, rttTicks * 2 + 2) {
+            probeFrom = 0
+        }
+        guard probeTicks > 0 else { return }
+        probeTicks -= 1
+        if probeTicks == 0 {
+            probeEvidence = 0
+            probeFrom = 0
+        }
+    }
+
+    private func capacityStep(_ sample: ReboundSample) -> Int64? {
+        guard capacityProbe, probeTicks > 0, recentBackoffs < 3, stableTicks >= 3,
+              probeEvidence >= max(3, rttTicks) << recentBackoffs,
+              restoreGoal == 0 || bitrate >= restoreGoal * 9 / 10,
+              let delivered = sample.deliveredBps, delivered >= bitrate * 9 / 10
+        else {
+            return nil
+        }
+        let gain: Int64 = recentBackoffs == 0 ? 150 : 115
+        var step = min(target, bitrate * gain / 100, delivered * (gain + 5) / 100)
+        if probeFailed > bitrate {
+            step = min(step, max(bitrate + 50000, (bitrate + probeFailed) / 2))
+        }
+        return step
+    }
+
+    private func backOffProbe(_ next: Int64) -> Int64 {
+        guard capacityProbe, probeFrom > 0, probeFrom < bitrate else {
+            return next
+        }
+        probeBackoffs += 1
+        recentBackoffs += 1
+        probeFailed = bitrate
+        probeEvidence = 0
+        let limit = probeFrom
+        probeFrom = 0
+        return min(next, limit)
     }
 
     @discardableResult
@@ -94,6 +158,7 @@ final class ReboundController {
         let lossRatio = lossRatio(sample)
         let newDrops = sample.dropped > (dropped ?? sample.dropped)
         dropped = sample.dropped
+        ageProbe()
         if restoreTicks > 0 {
             restoreTicks -= 1
             if restoreTicks == 0 {
@@ -103,6 +168,7 @@ final class ReboundController {
         }
         guard sample.rttMs > 0 else {
             restoreEvidence = 0
+            probeEvidence = 0
             state = "waiting"
             return bitrate
         }
@@ -241,6 +307,7 @@ final class ReboundController {
                 deliveryCuts += 1
             }
         }
+        next = backOffProbe(next)
         bitrate = max(Self.minimum, next)
         holdTicks = max(2, Int((max(smoothRtt, baseRtt) * 2 / 1000 / Self.interval).rounded(.up)))
     }
@@ -298,15 +365,27 @@ final class ReboundController {
                 confirmTicks = max(1, Int((smoothRtt / 1000 / Self.interval).rounded(.up)))
             }
         }
+        var restored = false
         if restoreEvidence >= 3, let delivered = sample.deliveredBps {
             let probe = min(restoreGoal, bitrate * 8 / 5, delivered * 17 / 10)
             if probe > next {
                 next = probe
                 restoreEvidence = 0
                 restoreSteps += 1
+                restored = true
                 state = "restore"
                 confirmTicks = max(1, Int((sample.rttMs / 1000 / Self.interval).rounded(.up)))
             }
+        }
+        if !restored, let step = capacityStep(sample), step > next {
+            probeFrom = bitrate
+            probeAge = 0
+            probeTicks = max(probeTicks, 50)
+            probeEvidence = 0
+            probeSteps += 1
+            next = step
+            state = "capacity"
+            confirmTicks = max(1, rttTicks)
         }
         bitrate = min(target, max(bitrate, next))
     }

@@ -174,6 +174,9 @@ class MatchedRunsTests(unittest.TestCase):
                                      {"low_delay_retries": True}, {"second_chance": True},
                                      {"gradual_rejoin": True}, {"second_chance": True, "priority_retries": True},
                                      {"emergency_cut": True, "fast_release": True},
+                                     {"emergency_cut": True, "fast_release": True, "restore_peak": True, "capacity_probe": True},
+                                     {"keyframe_pacing": True, "smooth_deadlines": True},
+                                     {"keyframe_pacing": True, "pace_bursts": True, "adaptive_pacing": True, "hybrid_pacing": True},
                                      {"emergency_cut": True, "fast_release": True, "restore_peak": True},
                                      {"keyframe_pacing": True, "pace_bursts": True, "adaptive_pacing": True},
                                      {"delivery_aware": True}, {"keyframe_pacing": True}, {"keyframe_pacing": True, "pace_bursts": True}, {"emergency_cut": True},
@@ -186,7 +189,7 @@ class MatchedRunsTests(unittest.TestCase):
             report.update(rapid_registration=True, **options)
             config.write_text(json.dumps(report))
             folders.append(folder)
-        self.assertEqual(len(set(match_runs(folders).values())), 20)
+        self.assertEqual(len(set(match_runs(folders).values())), 23)
 
     def recovery(self, name, seed, sizes, delay=5):
         folder = self.capture(name, "surge", seed)

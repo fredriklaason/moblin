@@ -31,6 +31,20 @@ class RecoveryWindowTests(unittest.TestCase):
         self.assertEqual((result["first_fast_step_s"], result["first_restore_step_s"]), (1, 2))
         self.assertEqual((result["mean_pacing_kbps"], result["min_hold_budget_ms"]), (5000, 110))
 
+    def test_hybrid_pacing_and_probe_activity_in_a_window(self):
+        rows = [dict(uptime_ns=t * 1000000000, requested_bps=4000000, applied_bps=4000000,
+                     delivered_bps="", pacing_kbps="10000", hold_budget_ms=200,
+                     adaptive_active=active, smooth_releases=smooth, deadline_releases=deadline,
+                     probe_steps=steps, probe_backoffs=backoffs)
+                for t, active, smooth, deadline, steps, backoffs in [
+                    (10, "1", "3", "7", 1, 0), (11, "0", "7", "8", 2, 0),
+                    (12, "1", "9", "8", 2, 1), (13, "1", "10", "9", 3, 1)]]
+        result = controller_stats(rows, 10, 1, 3)
+        self.assertEqual(result["adaptive_ticks"], 1)
+        self.assertEqual((result["smooth_releases"], result["deadline_releases"]), (6, 1))
+        self.assertEqual((result["probe_steps"], result["probe_backoffs"]), (1, 1))
+        self.assertEqual((result["first_probe_step_s"], result["first_probe_backoff_s"]), (1, 2))
+
     def test_verified_rate_requires_continuous_delivery_and_encoder_target(self):
         attempt = dict(verified_ranges=[[0, 20], [20, 85]])
         rows = [dict(frame=i, target_kbps=3999 if i == 42 else 4000) for i in range(10, 73)]

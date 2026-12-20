@@ -421,6 +421,9 @@ def transport(args, scenario, profiles, counts, folder):
         env["HARNESS_DELIVERY_LOG"] = str(int(args.delivery_log))
         env["HARNESS_KEYFRAME_PACING"] = str(int(args.keyframe_pacing))
         env["HARNESS_PACE_BURSTS"] = str(int(args.pace_bursts))
+        env["HARNESS_HYBRID_PACING"] = str(int(args.hybrid_pacing))
+        env["HARNESS_SMOOTH_DEADLINES"] = str(int(args.smooth_deadlines))
+        env["HARNESS_CAPACITY_PROBE"] = str(int(args.capacity_probe))
         env["HARNESS_FAST_RELEASE"] = str(int(args.fast_release))
         env["HARNESS_RESTORE_PEAK"] = str(int(args.restore_peak))
         env["HARNESS_ADAPTIVE_PACING"] = str(int(args.adaptive_pacing))
@@ -568,6 +571,9 @@ def main():
     parser.add_argument("--delivery-log", action="store_true", help="Log delivery feedback without enabling adaptive cuts")
     parser.add_argument("--keyframe-pacing", action="store_true", help="Spread keyframe bursts across sender ticks")
     parser.add_argument("--pace-bursts", action="store_true", help="Extend keyframe pacing to queues of 64 kB or more")
+    parser.add_argument("--hybrid-pacing", action="store_true", help="Enable adaptive pacing only during congestion")
+    parser.add_argument("--smooth-deadlines", action="store_true", help="Start draining bursts before their pacing deadline")
+    parser.add_argument("--capacity-probe", action="store_true", help="Probe for recovered capacity during bitrate restoration")
     parser.add_argument("--fast-release", action="store_true", help="Lift the emergency cap faster after confirmed delivery")
     parser.add_argument("--restore-peak", action="store_true", help="Probe toward the previous bitrate after fast release")
     parser.add_argument("--adaptive-pacing", action="store_true", help="Adjust burst pacing to delivery and latency headroom")
@@ -627,6 +633,12 @@ def main():
     args = parser.parse_args()
     if args.media_recovery and not args.recovery_keyframes:
         parser.error("--media-recovery requires --recovery-keyframes")
+    if args.hybrid_pacing and not args.adaptive_pacing:
+        parser.error("--hybrid-pacing requires --adaptive-pacing")
+    if args.smooth_deadlines and not args.keyframe_pacing:
+        parser.error("--smooth-deadlines requires --keyframe-pacing")
+    if args.capacity_probe and not args.restore_peak:
+        parser.error("--capacity-probe requires --restore-peak")
     if args.restore_peak and not args.fast_release:
         parser.error("--restore-peak requires --fast-release")
     if args.fast_release and not args.emergency_cut:
@@ -773,7 +785,8 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(fast_release=args.fast_release, restore_peak=args.restore_peak, adaptive_pacing=args.adaptive_pacing,
+    report = dict(hybrid_pacing=args.hybrid_pacing, smooth_deadlines=args.smooth_deadlines,
+                  capacity_probe=args.capacity_probe, fast_release=args.fast_release, restore_peak=args.restore_peak, adaptive_pacing=args.adaptive_pacing,
                   delivery_aware=args.delivery_aware, delivery_log=args.delivery_log,
                   keyframe_pacing=args.keyframe_pacing, pace_bursts=args.pace_bursts, emergency_cut=args.emergency_cut,
                   encoder_limit=args.encoder_limit, live_health=args.live_health, gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,

@@ -1185,6 +1185,38 @@ to distinguish lifting the cap from raising the request. Pacing columns
 summarize the samples in that window. The minimum budget is the smallest
 allowed hold, independent of how long a packet actually waited.
 
+### Isolating pacing and capacity changes
+
+Use the fast release, peak restoration and adaptive burst pacing combination
+above as the baseline. Toggle each of the following flags independently.
+All three are off by default.
+
+- `--hybrid-pacing` requires `--adaptive-pacing`. It starts at the fixed
+  pacing rate and hold budget. New drops activate adaptive pacing immediately.
+  Otherwise congestion must build up over several samples. Fifteen calm
+  samples restore fixed pacing. Check `adaptive_active` on each controller tick.
+- `--smooth-deadlines` requires `--keyframe-pacing`. When normal pacing would
+  leave packets queued at the oldest packet's deadline, a second token bucket
+  releases some early. The hard limit and repair priority still apply.
+  Compare `smooth_releases` with `deadline_releases` and queue overflow.
+  Without adaptive pacing use the session counters in `pacing_stats`.
+- `--capacity-probe` requires `--restore-peak`. Once near the previous peak
+  or after restoration expires, sustained delivery with low backlog and
+  stable RTT can justify a larger step toward the configured target.
+  Fresh congestion after a step reduces the next gain and requires more
+  samples. The emergency limit still applies. Check `probe_steps` and
+  `probe_backoffs` before attributing a bitrate change to this option.
+
+For a separate test of sustained recovery, substitute
+[garage-exit](routes/garage-exit.csv) in the walking command and replace
+the address changes with `--rebind "5.6:hotspot@$ip,6.4:phone@$ip"`.
+The two 2.5 Mbps uplinks fail 200 ms apart. Both stay down for 1.6 s
+before the hotspot returns at 9 Mbps and the phone follows at 10 Mbps.
+Use `python3 recovery_window.py --start 6.4 --end 24 "$out"` to measure
+the return after both links are available. Compare with the same seed
+and reference at 1000, 2000 and 3000 ms. Keep the walking tests too.
+This synthetic route deliberately removes subsequent fades.
+
 ### Live receiver alerts
 
 `--live-health` starts a single-threaded FFmpeg decoder in parallel with

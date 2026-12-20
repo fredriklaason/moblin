@@ -317,6 +317,12 @@ def finish(args, profiles, report, lines):
             lines.append(f"  - Fast cap steps {actions['fastSteps']}, bitrate restoration steps {actions['restoreSteps']}.")
         if report.get("adaptive_pacing") and (pacing := event.get("pacing_stats")):
             lines.append(f"  - Adaptive pacing ticks {pacing['adaptiveTicks']}, final rate {pacing['rateKbps']} kbps.")
+        if report.get("hybrid_pacing") and (actions := event.get("controller_stats")):
+            lines.append(f"  - Hybrid pacing entered {actions['hybridEntries']} times for {actions['hybridTicks']} ticks.")
+        if report.get("smooth_deadlines") and (pacing := event.get("pacing_stats")):
+            lines.append(f"  - Released {pacing['smoothReleases']} packets ahead of their pacing deadline.")
+        if report.get("capacity_probe") and (actions := event.get("controller_stats")):
+            lines.append(f"  - Capacity probes {actions['probeSteps']}, backoffs {actions['probeBackoffs']}.")
         if report.get("second_chance"):
             lines.append(f"  - Sent {event.get('second_chance_sent', 0)} second-chance retransmissions, "
                          f"including {event.get('keyframe_retries', 0)} packets from keyframe batches.")

@@ -21,9 +21,11 @@ def window_stats(attempt, start, end):
 
 
 def controller_stats(rows, epoch, start_s, end_s):
-    result = dict(controller_ticks=0, limited_ticks=0)
+    result = dict(controller_ticks=0, limited_ticks=0, adaptive_ticks=0)
     counters = {"delivery_cuts": "first_delivery_cut_s", "emergency_cuts": "first_emergency_cut_s",
-                "fast_steps": "first_fast_step_s", "restore_steps": "first_restore_step_s"}
+                "fast_steps": "first_fast_step_s", "restore_steps": "first_restore_step_s",
+                "probe_steps": "first_probe_step_s", "probe_backoffs": "first_probe_backoff_s",
+                "smooth_releases": "first_smooth_release_s", "deadline_releases": "first_deadline_release_s"}
     previous = dict.fromkeys(counters, 0)
     result.update(previous)
     result.update(dict.fromkeys(counters.values()))
@@ -35,7 +37,7 @@ def controller_stats(rows, epoch, start_s, end_s):
         if t >= end_s:
             break
         for key, first in counters.items():
-            current = int(row.get(key, 0))
+            current = int(row.get(key) or 0)
             if t >= start_s and current > previous[key]:
                 result[key] += current - previous[key]
                 if result[first] is None:
@@ -45,6 +47,7 @@ def controller_stats(rows, epoch, start_s, end_s):
             result["controller_ticks"] += 1
             result["limited_ticks"] += int(row["applied_bps"]) < int(row["requested_bps"])
             if row.get("pacing_kbps"):
+                result["adaptive_ticks"] += int(row.get("adaptive_active", 1))
                 pacing.append(int(row["pacing_kbps"]))
                 budgets.append(int(row["hold_budget_ms"]))
             if row["delivered_bps"]:
