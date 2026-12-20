@@ -313,6 +313,10 @@ def finish(args, profiles, report, lines):
             actions = event.get("controller_stats", {})
             lines.append(f"  - Delivery cuts {actions.get('deliveryCuts', 0)}, emergency cuts {actions.get('cuts', 0)}, "
                          f"emergency-limited ticks {actions.get('limitedTicks', 0)}.")
+        if report.get("fast_release") and (actions := event.get("controller_stats")):
+            lines.append(f"  - Fast cap steps {actions['fastSteps']}, bitrate restoration steps {actions['restoreSteps']}.")
+        if report.get("adaptive_pacing") and (pacing := event.get("pacing_stats")):
+            lines.append(f"  - Adaptive pacing ticks {pacing['adaptiveTicks']}, final rate {pacing['rateKbps']} kbps.")
         if report.get("second_chance"):
             lines.append(f"  - Sent {event.get('second_chance_sent', 0)} second-chance retransmissions, "
                          f"including {event.get('keyframe_retries', 0)} packets from keyframe batches.")

@@ -40,6 +40,10 @@ final class ReboundController {
     private var cleanTicks = 0
     private var stableTicks = 0
     private var previousPending: Int64?
+    private var restoreGoal: Int64 = 0
+    private var restoreTicks = 0
+    private var restoreEvidence = 0
+    private(set) var restoreSteps = 0
     private var collapsePeak: Int64 = 0
     private var drained = false
     private var surging = false
@@ -71,12 +75,34 @@ final class ReboundController {
         tick <= 5 ? 0 : ms
     }
 
+    func recordEmergencyLimit() {
+        restoreGoal = max(restoreGoal, bitrate, collapsePeak)
+        restoreTicks = 50
+        restoreEvidence = 0
+    }
+
+    private func trackRestoration(_ sample: ReboundSample, quiet: Bool, backlog: Double) {
+        guard restoreTicks > 0 else { return }
+        let healthy = quiet && backlog < min(110, latencyMs * 0.1)
+            && sample.rttMs < baseRtt + max(60, baseRtt * 0.5)
+            && (sample.deliveredBps ?? 0) >= bitrate * 7 / 10
+        restoreEvidence = healthy ? restoreEvidence + 1 : 0
+    }
+
     @discardableResult
     func update(_ sample: ReboundSample) -> Int64 {
         let lossRatio = lossRatio(sample)
         let newDrops = sample.dropped > (dropped ?? sample.dropped)
         dropped = sample.dropped
+        if restoreTicks > 0 {
+            restoreTicks -= 1
+            if restoreTicks == 0 {
+                restoreGoal = 0
+                restoreEvidence = 0
+            }
+        }
         guard sample.rttMs > 0 else {
+            restoreEvidence = 0
             state = "waiting"
             return bitrate
         }
@@ -85,6 +111,7 @@ final class ReboundController {
         trackRtt(sample.rttMs)
         let backlog = max(0, Double(sample.pendingMs) - sample.rttMs)
         let quiet = !rising && !newDrops && lossRatio < 0.05 && backlog < latencyMs * 0.15
+        trackRestoration(sample, quiet: quiet, backlog: backlog)
         let shortfall = deliveryShortfall(sample, congested: rising || newDrops || lossRatio >= 0.02,
                                           backlog: backlog)
         stableTicks = quiet ? stableTicks + 1 : 0
@@ -269,6 +296,16 @@ final class ReboundController {
                 next = step
                 state = "catchup"
                 confirmTicks = max(1, Int((smoothRtt / 1000 / Self.interval).rounded(.up)))
+            }
+        }
+        if restoreEvidence >= 3, let delivered = sample.deliveredBps {
+            let probe = min(restoreGoal, bitrate * 8 / 5, delivered * 17 / 10)
+            if probe > next {
+                next = probe
+                restoreEvidence = 0
+                restoreSteps += 1
+                state = "restore"
+                confirmTicks = max(1, Int((sample.rttMs / 1000 / Self.interval).rounded(.up)))
             }
         }
         bitrate = min(target, max(bitrate, next))

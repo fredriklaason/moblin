@@ -7,6 +7,10 @@ struct EmergencyCut {
     private static let packetBits = 1316.0 * 8
     private static let tickSeconds = 0.2
     private static let rttWindow = 50
+    private static let fastStepTicks = 2
+    private static let fastRecutWindow = 25
+    private static let fastCooldownTicks = 150
+    private let fastRelease: Bool
     private var rtts: [Double] = []
     private var lastRtt: Double?
     private var lastPending: Int64?
@@ -25,8 +29,15 @@ struct EmergencyCut {
     private var releases = 0
     private var limitedTicks = 0
     private var staleTicks = 0
+    private var stableTicks = 0
+    private var sinceFast: Int?
+    private var fastCooldown = 0
+    private var fastSteps = 0
+    private var fastRecuts = 0
 
-    init() {}
+    init(fastRelease: Bool = false) {
+        self.fastRelease = fastRelease
+    }
 
     var stats: [String: Int] {
         [
@@ -37,6 +48,8 @@ struct EmergencyCut {
             "limitedTicks": limitedTicks,
             "staleTicks": staleTicks,
             "capKbps": cap.map { Int($0 / 1000) } ?? 0,
+            "fastSteps": fastSteps,
+            "fastRecuts": fastRecuts,
         ]
     }
 
@@ -52,9 +65,12 @@ struct EmergencyCut {
         lastPending = pendingMs
         let stale = rttMs > 0 && lastRtt == rttMs
         lastRtt = rttMs
+        sinceFast = sinceFast.map { $0 + 1 }
+        fastCooldown = max(0, fastCooldown - 1)
         guard rttMs > 0 else {
             stuckTicks = 0
             risingTicks = 0
+            stableTicks = 0
             return limit(requested)
         }
         staleTicks = stale ? staleTicks + 1 : 0
@@ -79,6 +95,11 @@ struct EmergencyCut {
             && (stuckTicks >= 2 || risingTicks >= 3 || (risingTicks >= 2 && strong))
         let distressed = stalled || (newDrops && overdue > threshold / 2)
         let recovered = !distressed && !newDrops && !shortfall && growth < 60 && overdue < max(250, 1.5 * reference)
+        let rttSettled = !stale && rttMs <= max(1.5 * base, base + 60)
+        let drained = growth < 40 && overdue < max(150, reference)
+        let delivering = deliveredBps.map { sendBps >= 300_000 && Double($0) >= sendBps * 0.85 } ?? true
+        let steady = recovered && rttSettled && drained && delivering && !lossy
+        stableTicks = steady ? stableTicks + 1 : 0
         if distressed {
             detections += 1
             quietTicks = 0
@@ -87,7 +108,7 @@ struct EmergencyCut {
         } else {
             quietTicks += 1
             cleanTicks = recovered ? cleanTicks + 1 : 0
-            release(requested: requested)
+            release(requested: requested, delivery: deliveredBps != nil)
         }
         return limit(requested)
     }
@@ -111,16 +132,25 @@ struct EmergencyCut {
         cap = next
         cuts += 1
         sinceCut = 0
+        if let sinceFast, sinceFast <= Self.fastRecutWindow {
+            fastRecuts += 1
+            fastCooldown = Self.fastCooldownTicks
+            self.sinceFast = nil
+        }
         if next < Self.emergencyBps {
             deepCuts += 1
         }
     }
 
-    private mutating func release(requested: Int64) {
+    private mutating func release(requested: Int64, delivery: Bool) {
         guard let current = cap else {
             return
         }
         sinceCut += 1
+        if fastRelease, fastCooldown == 0, sinceCut >= 3, stableTicks >= (delivery ? 3 : 5) {
+            fastStep(current: current, requested: requested)
+            return
+        }
         if !ramping {
             ramping = cleanTicks >= 5 || (quietTicks >= 10 && sinceCut >= 25) || sinceCut >= 75
         }
@@ -128,6 +158,22 @@ struct EmergencyCut {
             return
         }
         let next = max(current * 5 / 4, current + 250_000)
+        if next >= requested {
+            cap = nil
+            ramping = false
+            releases += 1
+        } else {
+            cap = next
+        }
+    }
+
+    private mutating func fastStep(current: Int64, requested: Int64) {
+        guard sinceFast.map({ $0 >= Self.fastStepTicks }) ?? true else {
+            return
+        }
+        let next = max(current * 2, current + 1_000_000)
+        fastSteps += 1
+        sinceFast = 0
         if next >= requested {
             cap = nil
             ramping = false

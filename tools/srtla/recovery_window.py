@@ -21,16 +21,21 @@ def window_stats(attempt, start, end):
 
 
 def controller_stats(rows, epoch, start_s, end_s):
-    result = dict(controller_ticks=0, delivery_cuts=0, emergency_cuts=0, limited_ticks=0,
-                  first_delivery_cut_s=None, first_emergency_cut_s=None)
-    previous = {"delivery_cuts": 0, "emergency_cuts": 0}
+    result = dict(controller_ticks=0, limited_ticks=0)
+    counters = {"delivery_cuts": "first_delivery_cut_s", "emergency_cuts": "first_emergency_cut_s",
+                "fast_steps": "first_fast_step_s", "restore_steps": "first_restore_step_s"}
+    previous = dict.fromkeys(counters, 0)
+    result.update(previous)
+    result.update(dict.fromkeys(counters.values()))
+    pacing = []
+    budgets = []
     samples = []
     for row in rows:
         t = int(row["uptime_ns"]) / 1e9 - epoch
         if t >= end_s:
             break
-        for key, first in (("delivery_cuts", "first_delivery_cut_s"), ("emergency_cuts", "first_emergency_cut_s")):
-            current = int(row[key])
+        for key, first in counters.items():
+            current = int(row.get(key, 0))
             if t >= start_s and current > previous[key]:
                 result[key] += current - previous[key]
                 if result[first] is None:
@@ -39,10 +44,26 @@ def controller_stats(rows, epoch, start_s, end_s):
         if t >= start_s:
             result["controller_ticks"] += 1
             result["limited_ticks"] += int(row["applied_bps"]) < int(row["requested_bps"])
+            if row.get("pacing_kbps"):
+                pacing.append(int(row["pacing_kbps"]))
+                budgets.append(int(row["hold_budget_ms"]))
             if row["delivered_bps"]:
                 samples.append(int(row["delivered_bps"]))
-    return dict(result, delivery_samples=len(samples),
+    return dict(result, mean_pacing_kbps=round(sum(pacing) / len(pacing)) if pacing else None,
+                min_hold_budget_ms=min(budgets, default=None), delivery_samples=len(samples),
                 acknowledged_kbps=round(sum(samples) / len(samples) / 1000) if samples else None)
+
+
+def verified_rate_frame(attempt, rows, threshold):
+    targets = {int(row["frame"]): int(row["target_kbps"]) for row in rows}
+    start, stop = min(targets), max(targets) + 1
+    for first, last in attempt["verified_ranges"]:
+        count = 0
+        for frame in range(max(first, start), min(last, stop)):
+            count = count + 1 if targets[frame] >= threshold else 0
+            if count == 30:
+                return frame - 29
+    return None
 
 
 def analyze(folder, start_s, end_s):
@@ -64,7 +85,10 @@ def analyze(folder, start_s, end_s):
                   start_frame=start, stop_frame=end, initial_kbps=int(rows[0]["target_kbps"]),
                   encoded_kbps=round(0.24 * sum(int(r["ts_bytes"]) for r in rows) / len(rows)),
                   **window_stats(attempt, start, end))
-    if any(report.get(flag) for flag in ("delivery_log", "delivery_aware", "emergency_cut")):
+    if report.get("video_kbps"):
+        result["first_verified_half_target_frame"] = verified_rate_frame(attempt, rows, report["video_kbps"] / 2)
+        result["mean_target_kbps"] = round(sum(int(row["target_kbps"]) for row in rows) / len(rows))
+    if any(report.get(flag) for flag in ("delivery_log", "delivery_aware", "emergency_cut", "adaptive_pacing")):
         with (path / "controller.csv").open() as source:
             result.update(controller_stats(csv.DictReader(source), report["epoch"], start_s, end_s))
     lost = unrepaired_packets(path, start_s, end_s)

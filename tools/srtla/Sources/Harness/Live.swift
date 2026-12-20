@@ -40,6 +40,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private let target: UInt32
     private let latency: Int32
     private let deliveryAware: Bool
+    private let adaptivePacing: Bool
+    private let restorePeak: Bool
     private var emergency: EmergencyCut?
     private var controllerLog: FileHandle?
     let trackDelivery: Bool
@@ -67,8 +69,13 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         self.input = input
         folder = URL(fileURLWithPath: output).deletingLastPathComponent()
         deliveryAware = env["HARNESS_DELIVERY_AWARE"] == "1"
-        emergency = env["HARNESS_EMERGENCY_CUT"] == "1" ? EmergencyCut() : nil
-        trackDelivery = deliveryAware || env["HARNESS_EMERGENCY_CUT"] == "1" || env["HARNESS_DELIVERY_LOG"] == "1"
+        adaptivePacing = env["HARNESS_ADAPTIVE_PACING"] == "1"
+        restorePeak = env["HARNESS_RESTORE_PEAK"] == "1"
+        if env["HARNESS_EMERGENCY_CUT"] == "1" {
+            emergency = EmergencyCut(fastRelease: env["HARNESS_FAST_RELEASE"] == "1")
+        }
+        trackDelivery = deliveryAware || adaptivePacing || env["HARNESS_EMERGENCY_CUT"] == "1"
+            || env["HARNESS_DELIVERY_LOG"] == "1"
         limit = EncoderLimit(env["HARNESS_ENCODER_LIMIT"] ?? "")
         mode = env["HARNESS_ABR"]!
         target = UInt32(env["HARNESS_KBPS"]!)! * 1000
@@ -117,7 +124,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         if trackDelivery {
             let path = folder.appendingPathComponent("controller.csv")
             let header = "uptime_ns,delivered_bps,send_mbps,pending_ms,rtt_ms,in_flight,retries,drops,"
-                + "state,requested_bps,applied_bps,delivery_cuts,emergency_cuts\n"
+                + "state,requested_bps,applied_bps,delivery_cuts,emergency_cuts,"
+                + "fast_steps,restore_steps,pacing_kbps,hold_budget_ms,deadline_releases\n"
             do {
                 try Data(header.utf8).write(to: path)
                 controllerLog = try FileHandle(forWritingTo: path)
@@ -150,12 +158,12 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         let interval = ["fight", "calibrated", "rebound", "surge", "accelerated", "catchup"].contains(mode) ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
-            self.updateController(client: client, stats: stream.stats(), interval: interval,
+            self.updateController(client: client, stream: stream, stats: stream.stats(), interval: interval,
                                   pendingMs: self.rebound == nil ? 0 : stream.pendingMs())
         }
     }
 
-    private func updateController(client: SrtlaClient, stats: SrtPerformanceData, interval: Double,
+    private func updateController(client: SrtlaClient, stream: Stream, stats: SrtPerformanceData, interval: Double,
                                   pendingMs: Int64 = 0) {
         if ticks % Int(1 / interval) == 0 {
             let total = client.getTotalByteCount()
@@ -164,6 +172,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         }
         if let rebound {
             let delivered = trackDelivery ? client.deliveredBps() : nil
+            let pacing = adaptivePacing ? stream.updatePacing(deliveredBps: delivered, sendMbps: stats.mbpsSendRate,
+                                                              pendingMs: pendingMs, rttMs: stats.msRtt) : nil
             let requested = rebound.update(ReboundSample(
                 rttMs: ReboundController.sampleRtt(stats.msRtt, tick: ticks), pendingMs: pendingMs, retransmitted: stats.pktRetransTotal,
                 dropped: stats.pktSndDropTotal, sendMbps: stats.mbpsSendRate,
@@ -173,12 +183,19 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
                                             sendMbps: stats.mbpsSendRate, pendingMs: pendingMs,
                                             rttMs: stats.msRtt, retransmitted: stats.pktRetransTotal,
                                             dropped: stats.pktSndDropTotal, inFlight: stats.pktFlightSize) ?? requested
+            if restorePeak, bitrate < requested {
+                rebound.recordEmergencyLimit()
+            }
             if let controllerLog {
-                let row: [String] = [String(DispatchTime.now().uptimeNanoseconds), delivered.map { String($0) } ?? "",
+                let actions = emergency?.stats
+                var row: [String] = [String(DispatchTime.now().uptimeNanoseconds), delivered.map { String($0) } ?? "",
                            String(stats.mbpsSendRate), String(pendingMs), String(stats.msRtt),
                            String(stats.pktFlightSize), String(stats.pktRetransTotal), String(stats.pktSndDropTotal),
                            rebound.state, String(requested), String(bitrate), String(rebound.deliveryCuts),
-                           String(emergency?.stats["cuts"] ?? 0)]
+                           String(actions?["cuts"] ?? 0), String(actions?["fastSteps"] ?? 0), String(rebound.restoreSteps)]
+                for key in ["rateKbps", "holdBudgetMs", "deadlineReleases"] {
+                    row.append(pacing?[key].map { String($0) } ?? "")
+                }
                 controllerLog.write(Data((row.joined(separator: ",") + "\n").utf8))
             }
             requestWord.mutate { $0 = VideoTier.full.request(bitrate: UInt32(min(Int64(target), bitrate))) }
@@ -202,6 +219,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         queue.sync {
             var result = emergency?.stats ?? [:]
             result["deliveryCuts"] = rebound?.deliveryCuts ?? 0
+            result["restoreSteps"] = rebound?.restoreSteps ?? 0
             return result
         }
     }
@@ -237,7 +255,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             if let algorithm = self.algorithm {
                 self.ticks += 1
                 if self.ticks.isMultiple(of: 2) {
-                    self.updateController(client: client, stats: stats, interval: AdaptiveController.interval)
+                    self.updateController(client: client, stream: stream, stats: stats, interval: AdaptiveController.interval)
                 }
                 fight = Int64(algorithm.getCurrentBitrate())
                 if let hybrid = self.hybrid {

@@ -195,7 +195,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
                            secondChance: secondChance,
                            priorityRetries: ProcessInfo.processInfo.environment["HARNESS_PRIORITY_RETRIES"] == "1",
                            keyframePacing: keyframePacing,
-                           paceBursts: ProcessInfo.processInfo.environment["HARNESS_PACE_BURSTS"] == "1")
+                           paceBursts: ProcessInfo.processInfo.environment["HARNESS_PACE_BURSTS"] == "1",
+                           adaptivePacing: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_PACING"] == "1")
         sender.delegate = self
     }
 
@@ -350,6 +351,13 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func keyframeRetryCount() -> Int {
         srtlaClientQueue.sync { sender.keyframeRetryCount }
+    }
+
+    func updatePacing(deliveredBps: Int64?, sendMbps: Double, pendingMs: Int64, rttMs: Double) -> [String: Int] {
+        srtlaClientQueue.sync {
+            sender.updatePacing(deliveredBps: deliveredBps, sendMbps: sendMbps, pendingMs: pendingMs, rttMs: rttMs)
+            return sender.pacingStats
+        }
     }
 
     func pacingStats() -> [String: Int] {

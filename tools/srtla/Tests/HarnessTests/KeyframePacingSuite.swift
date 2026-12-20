@@ -2,7 +2,7 @@ import Foundation
 @testable import Harness
 import Testing
 
-private final class PacingRecorder: SrtSenderDelegate, @unchecked Sendable {
+final class PacingRecorder: SrtSenderDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var packets: [Data] = []
 
@@ -29,13 +29,14 @@ private func controlPacket(_ values: [UInt32]) -> Data {
 
 private let packetBytes = 1332
 
-private struct PacingRig {
+struct PacingRig {
     let sender: SrtSender
     let recorder = PacingRecorder()
     let start = ContinuousClock.now + .seconds(1)
 
-    init(pacing: Bool) {
-        sender = SrtSender(streamId: nil, latency: 1000, experimental: false, keyframePacing: pacing)
+    init(pacing: Bool, adaptive: Bool = false) {
+        sender = SrtSender(streamId: nil, latency: 1000, experimental: false, keyframePacing: pacing,
+                           paceBursts: adaptive, adaptivePacing: adaptive)
         sender.delegate = recorder
         input(controlPacket([0x8000_0000, 0, 0, 0, 5, 0, 0, 1500, 8192, 0xFFFF_FFFF, 0x1234, 0x5678, 0, 0, 0, 0]))
     }

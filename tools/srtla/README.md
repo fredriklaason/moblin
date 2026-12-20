@@ -1129,6 +1129,62 @@ of ticks when the emergency cap lowered the request. Check full-session
 verified live frames and damage too. A cut can protect the decoder while
 making the switcher stay on clips longer.
 
+### Measuring bitrate recovery and adaptive pacing
+
+To reproduce the recovery comparison, start with the 24 s walking command.
+Use the same reference and seed for each variant and a separate output
+directory per run. Keep `--second-chance --confirmed-retries --live-health
+--delivery-log --emergency-cut` on every walk. Use the same changing
+addresses and leave out `--encoder-limit`. Combine one choice from each
+column independently.
+
+| Emergency release | Burst pacing |
+|---|---|
+| Original, no additional flags | Off, no additional flags |
+| `--fast-release` | `--keyframe-pacing --pace-bursts` |
+| `--fast-release --restore-peak` | `--keyframe-pacing --pace-bursts --adaptive-pacing` |
+
+Fast release changes how quickly the emergency ceiling rises. It looks
+for three stable 200 ms samples with recent RTT updates, a drained queue,
+low retry pressure and acknowledged delivery at least 85% of send rate.
+With unknown delivery it waits for five stable samples. The cap can double
+or rise by 1 Mbps, whichever is larger. Fast steps are separated by at
+least 400 ms. Another cut within five seconds suspends fast steps for
+30 seconds. The original gradual release still works during this period.
+
+Surge may still request a low bitrate after the cap lifts. The optional
+`--restore-peak` experiment lets it probe toward its earlier request or
+recorded peak for up to ten seconds after the last binding limit. Three
+healthy samples with delivery at least 70% of the current target allow
+a probe bounded by 1.6 times the current target, 1.7 times acknowledged
+delivery and the previous peak. The emergency limit always applies last.
+
+Adaptive pacing requires Surge and both burst flags. It uses the original
+pacing rate as a ceiling. When positive delivery falls below 85% of send
+rate it aims for 1.2 times acknowledged delivery, reserving room for new
+data and repairs. Missing or zero delivery retains the original rate.
+The pacer can hold packets for at most half the remaining SRT budget
+after subtracting pending age, half an RTT and 30 ms. The original hold
+limit still applies. Repairs bypass pacing. `controller.csv` records
+the rate, hold budget and cumulative deadline releases for this mode.
+
+Run the window tool twice to separate partial recovery from the return
+to good coverage.
+
+```sh
+python3 recovery_window.py --start 11.3 --end 14.3 "$out"
+python3 recovery_window.py --start 19 --end 24 "$out"
+```
+
+`first_verified_half_target_frame` is the first source frame of a full
+second within the window that passes picture, tone and delivery-gap
+checks with every encoder request at least half the configured target.
+A blank means no qualifying second. Compare `mean_target_kbps` with
+`encoded_kbps` for actual TS output. Check `fast_steps` and `restore_steps`
+to distinguish lifting the cap from raising the request. Pacing columns
+summarize the samples in that window. The minimum budget is the smallest
+allowed hold, independent of how long a packet actually waited.
+
 ### Live receiver alerts
 
 `--live-health` starts a single-threaded FFmpeg decoder in parallel with

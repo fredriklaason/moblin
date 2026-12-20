@@ -172,7 +172,8 @@ def match_runs(runs, recovery=False, grid=False, latency_sweep=False):
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
         for key, label in (("delivery_aware", "delivery-aware"), ("emergency_cut", "emergency-cut"),
-                           ("keyframe_pacing", "keyframe-pacing"), ("pace_bursts", "pace-bursts"),
+                           ("fast_release", "fast-release"), ("restore_peak", "restore-peak"),
+                           ("adaptive_pacing", "adaptive-pacing"), ("keyframe_pacing", "keyframe-pacing"), ("pace_bursts", "pace-bursts"),
                            ("priority_retries", "priority-retries"), ("gradual_rejoin", "gradual-rejoin"),
                            ("second_chance", "second-chance"), ("adaptive_health", "adaptive-health"),
                            ("media_recovery", "media-recovery"), ("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),

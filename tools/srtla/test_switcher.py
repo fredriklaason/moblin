@@ -173,6 +173,9 @@ class MatchedRunsTests(unittest.TestCase):
         for i, options in enumerate([{}, {"confirmed_retries": True}, {"early_failover": True},
                                      {"low_delay_retries": True}, {"second_chance": True},
                                      {"gradual_rejoin": True}, {"second_chance": True, "priority_retries": True},
+                                     {"emergency_cut": True, "fast_release": True},
+                                     {"emergency_cut": True, "fast_release": True, "restore_peak": True},
+                                     {"keyframe_pacing": True, "pace_bursts": True, "adaptive_pacing": True},
                                      {"delivery_aware": True}, {"keyframe_pacing": True}, {"keyframe_pacing": True, "pace_bursts": True}, {"emergency_cut": True},
                                      {"encoder_limit": [321, 405, 2000]}, {"encoder_limit": [339, 405, 2000]},
                                      {"adaptive_health": True}, {"media_recovery": True},
@@ -183,7 +186,7 @@ class MatchedRunsTests(unittest.TestCase):
             report.update(rapid_registration=True, **options)
             config.write_text(json.dumps(report))
             folders.append(folder)
-        self.assertEqual(len(set(match_runs(folders).values())), 17)
+        self.assertEqual(len(set(match_runs(folders).values())), 20)
 
     def recovery(self, name, seed, sizes, delay=5):
         folder = self.capture(name, "surge", seed)

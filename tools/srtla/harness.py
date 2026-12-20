@@ -421,6 +421,9 @@ def transport(args, scenario, profiles, counts, folder):
         env["HARNESS_DELIVERY_LOG"] = str(int(args.delivery_log))
         env["HARNESS_KEYFRAME_PACING"] = str(int(args.keyframe_pacing))
         env["HARNESS_PACE_BURSTS"] = str(int(args.pace_bursts))
+        env["HARNESS_FAST_RELEASE"] = str(int(args.fast_release))
+        env["HARNESS_RESTORE_PEAK"] = str(int(args.restore_peak))
+        env["HARNESS_ADAPTIVE_PACING"] = str(int(args.adaptive_pacing))
         env["HARNESS_EMERGENCY_CUT"] = str(int(args.emergency_cut))
         env["HARNESS_SECOND_CHANCE"] = str(int(args.second_chance))
         env["HARNESS_ADAPTIVE_HEALTH"] = str(int(args.adaptive_health))
@@ -565,6 +568,9 @@ def main():
     parser.add_argument("--delivery-log", action="store_true", help="Log delivery feedback without enabling adaptive cuts")
     parser.add_argument("--keyframe-pacing", action="store_true", help="Spread keyframe bursts across sender ticks")
     parser.add_argument("--pace-bursts", action="store_true", help="Extend keyframe pacing to queues of 64 kB or more")
+    parser.add_argument("--fast-release", action="store_true", help="Lift the emergency cap faster after confirmed delivery")
+    parser.add_argument("--restore-peak", action="store_true", help="Probe toward the previous bitrate after fast release")
+    parser.add_argument("--adaptive-pacing", action="store_true", help="Adjust burst pacing to delivery and latency headroom")
     parser.add_argument("--emergency-cut", action="store_true", help="Temporarily lower video requests on rapid overload")
     parser.add_argument("--live-health", action="store_true", help="Decode received media continuously and log causal alerts")
     parser.add_argument("--hotspot-probes", action="store_true", help="Estimate Wi-Fi and upstream health using simulated echo replies")
@@ -621,6 +627,12 @@ def main():
     args = parser.parse_args()
     if args.media_recovery and not args.recovery_keyframes:
         parser.error("--media-recovery requires --recovery-keyframes")
+    if args.restore_peak and not args.fast_release:
+        parser.error("--restore-peak requires --fast-release")
+    if args.fast_release and not args.emergency_cut:
+        parser.error("--fast-release requires --emergency-cut")
+    if args.adaptive_pacing and (not args.pace_bursts or args.abr != "surge"):
+        parser.error("--adaptive-pacing requires --pace-bursts and --abr surge")
     if (args.delivery_aware or args.delivery_log or args.emergency_cut) and args.abr != "surge":
         parser.error("Delivery feedback and emergency cuts require --abr surge")
     if args.pace_bursts and not args.keyframe_pacing:
@@ -761,7 +773,8 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(delivery_aware=args.delivery_aware, delivery_log=args.delivery_log,
+    report = dict(fast_release=args.fast_release, restore_peak=args.restore_peak, adaptive_pacing=args.adaptive_pacing,
+                  delivery_aware=args.delivery_aware, delivery_log=args.delivery_log,
                   keyframe_pacing=args.keyframe_pacing, pace_bursts=args.pace_bursts, emergency_cut=args.emergency_cut,
                   encoder_limit=args.encoder_limit, live_health=args.live_health, gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,
                   hotspot_probes=args.hotspot_probes, second_chance=args.second_chance, adaptive_health=args.adaptive_health,

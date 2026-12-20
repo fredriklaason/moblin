@@ -706,9 +706,15 @@ struct SrtKeyframePacingStats: Equatable {
     var deadlineReleases = 0
     var maxDelayMs = 0
     var rateKbps = 0
+    var adaptive = false
+    var adaptiveTicks = 0
+    var linkLimitedTicks = 0
+    var holdBudgetMs = 0
+    var deliveredKbps = 0
+    var retryKbps = 0
 
     var dictionary: [String: Int] {
-        [
+        var dictionary = [
             "keyframes": keyframes,
             "otherBursts": otherBursts,
             "heldTicks": heldTicks,
@@ -717,6 +723,43 @@ struct SrtKeyframePacingStats: Equatable {
             "maxDelayMs": maxDelayMs,
             "rateKbps": rateKbps,
         ]
+        if adaptive {
+            dictionary["adaptiveTicks"] = adaptiveTicks
+            dictionary["linkLimitedTicks"] = linkLimitedTicks
+            dictionary["holdBudgetMs"] = holdBudgetMs
+            dictionary["deliveredKbps"] = deliveredKbps
+            dictionary["retryKbps"] = retryKbps
+        }
+        return dictionary
+    }
+}
+
+struct SrtAdaptivePacing {
+    static let minimumRateBps = 1_000_000.0
+    static let starvationMargin = 1.15
+    static let applicationLimitedShare = 0.85
+    static let linkLimitedMultiplier = 1.2
+    static let deadlineMarginUs: Int64 = 30000
+
+    static func targetRateBps(deliveredBps: Int64?,
+                              sendBps: Double,
+                              offeredBps: Double,
+                              retryBps: Double,
+                              ceilingBps: Double) -> (rateBps: Double, linkLimited: Bool)
+    {
+        let floor = min(ceilingBps, max(minimumRateBps, starvationMargin * (offeredBps + retryBps)))
+        guard let deliveredBps, deliveredBps > 0, sendBps > 0,
+              Double(deliveredBps) < applicationLimitedShare * sendBps
+        else {
+            return (ceilingBps, false)
+        }
+        return (min(ceilingBps, max(floor, linkLimitedMultiplier * Double(deliveredBps))), true)
+    }
+
+    static func holdBudgetUs(latencyMs: UInt16, pendingMs: Int64, rttMs: Double, maximumUs: Int64) -> Int64 {
+        let headroomUs = Int64(latencyMs) * 1000 - max(0, pendingMs) * 1000
+            - Int64(max(0, rttMs) * 500) - deadlineMarginUs
+        return min(maximumUs, max(0, headroomUs / 2))
     }
 }
 
@@ -727,6 +770,12 @@ struct SrtKeyframePacer {
     static let maximumHoldUs: Int64 = 200_000
     let holdBudgetUs: Int64
     private let paceBursts: Bool
+    private let latencyMs: UInt16
+    private let adaptive: Bool
+    private var adaptiveRateBps: Double?
+    private var adaptiveHoldBudgetUs: Int64?
+    private var retransmittedBytes = 0
+    private var lastAdaptiveUpdate: ContinuousClock.Instant?
     private var tokens = burstBytes
     private var lastRefill: ContinuousClock.Instant?
     private var offeredBps = 0.0
@@ -738,13 +787,65 @@ struct SrtKeyframePacer {
     private var heldThrough: UInt32?
     private(set) var stats = SrtKeyframePacingStats()
 
-    init(latencyMs: UInt16, paceBursts: Bool = false) {
+    init(latencyMs: UInt16, paceBursts: Bool = false, adaptive: Bool = false) {
         self.paceBursts = paceBursts
+        self.latencyMs = latencyMs
+        self.adaptive = adaptive
         holdBudgetUs = min(Self.maximumHoldUs, Int64(latencyMs) * 1000 / 4)
+        stats.adaptive = adaptive
+        if adaptive {
+            stats.holdBudgetMs = Int(holdBudgetUs / 1000)
+        }
+    }
+
+    var staticRateBps: Double {
+        max(Self.minimumRateBps, Self.offeredRateMultiplier * offeredBps)
     }
 
     var rateBps: Double {
-        max(Self.minimumRateBps, Self.offeredRateMultiplier * offeredBps)
+        guard let adaptiveRateBps else {
+            return staticRateBps
+        }
+        return min(staticRateBps, adaptiveRateBps)
+    }
+
+    var currentHoldBudgetUs: Int64 {
+        adaptiveHoldBudgetUs ?? holdBudgetUs
+    }
+
+    mutating func update(deliveredBps: Int64?,
+                         sendMbps: Double,
+                         pendingMs: Int64,
+                         rttMs: Double,
+                         now: ContinuousClock.Instant)
+    {
+        guard adaptive else {
+            return
+        }
+        var retryBps = 0.0
+        if let lastAdaptiveUpdate, lastAdaptiveUpdate < now {
+            retryBps = Double(8 * retransmittedBytes) / lastAdaptiveUpdate.duration(to: now).seconds
+        }
+        lastAdaptiveUpdate = now
+        retransmittedBytes = 0
+        let target = SrtAdaptivePacing.targetRateBps(deliveredBps: deliveredBps,
+                                                     sendBps: max(0, sendMbps) * 1_000_000,
+                                                     offeredBps: offeredBps,
+                                                     retryBps: retryBps,
+                                                     ceilingBps: staticRateBps)
+        adaptiveRateBps = target.rateBps
+        adaptiveHoldBudgetUs = SrtAdaptivePacing.holdBudgetUs(latencyMs: latencyMs,
+                                                              pendingMs: pendingMs,
+                                                              rttMs: rttMs,
+                                                              maximumUs: holdBudgetUs)
+        stats.adaptiveTicks += 1
+        if target.linkLimited {
+            stats.linkLimitedTicks += 1
+        }
+        stats.rateKbps = Int(rateBps / 1000)
+        stats.holdBudgetMs = Int(currentHoldBudgetUs / 1000)
+        stats.deliveredKbps = Int(max(0, deliveredBps ?? 0) / 1000)
+        stats.retryKbps = Int(retryBps / 1000)
     }
 
     mutating func enqueued(bytes: Int, keyframe: Bool, now: ContinuousClock.Instant) {
@@ -799,6 +900,9 @@ struct SrtKeyframePacer {
 
     mutating func retransmitted(bytes: Int) {
         tokens = max(0, tokens - Double(bytes))
+        if adaptive {
+            retransmittedBytes += bytes
+        }
     }
 
     mutating func mayRelease(bytes: Int, ageUs: Int64, sequenceNumber: UInt32, queued: Int) -> Bool {
@@ -808,7 +912,7 @@ struct SrtKeyframePacer {
         }
         if tokens >= Double(bytes) {
             tokens -= Double(bytes)
-        } else if ageUs >= holdBudgetUs {
+        } else if ageUs >= currentHoldBudgetUs {
             tokens = 0
             stats.deadlineReleases += 1
         } else {
@@ -900,9 +1004,12 @@ class SrtSender: @unchecked Sendable {
          secondChance: Bool = false,
          priorityRetries: Bool = false,
          keyframePacing: Bool = false,
-         paceBursts: Bool = false)
+         paceBursts: Bool = false,
+         adaptivePacing: Bool = false)
     {
-        keyframePacer = keyframePacing ? SrtKeyframePacer(latencyMs: latency, paceBursts: paceBursts) : nil
+        keyframePacer = keyframePacing
+            ? SrtKeyframePacer(latencyMs: latency, paceBursts: paceBursts, adaptive: adaptivePacing)
+            : nil
         self.secondChance = secondChance
         self.priorityRetries = priorityRetries
         self.capacityReplay = capacityReplay
@@ -1158,6 +1265,19 @@ class SrtSender: @unchecked Sendable {
             return 0
         }
         return Double(packetsInFlight.count + packetsToSend.count - 1) * 1_000_000 / Double(spanUs)
+    }
+
+    func updatePacing(deliveredBps: Int64?,
+                      sendMbps: Double,
+                      pendingMs: Int64,
+                      rttMs: Double,
+                      now: ContinuousClock.Instant = .now)
+    {
+        keyframePacer?.update(deliveredBps: deliveredBps,
+                              sendMbps: sendMbps,
+                              pendingMs: pendingMs,
+                              rttMs: rttMs,
+                              now: now)
     }
 
     func oldestPendingPacketTime() -> ContinuousClock.Instant? {
