@@ -5,6 +5,9 @@ ffprobe, pkg-config and libsrt. Homebrew supplies the media and build tools with
 `brew install ffmpeg pkgconf srt x264`. The first build fetches Swift Collections.
 No account, signing, camera, phone or public stream is needed.
 
+See the [review of rounds 1–17](AUDIT.md) for the ranked findings,
+limits of the evidence and criteria for testing on phones.
+
 ## Real video and paired field measurements
 
 Run from the repository root. The first command downloads about 202 MB with
