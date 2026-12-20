@@ -148,6 +148,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private var probedConnections: [RemoteConnection] = []
     private let lowDelayRetries: Bool
     private let earlyFailover: Bool
+    private let adaptiveHealth: Bool
     private let preferResponsiveLinks: Bool
     private let preferAlternateRetransmissions: Bool
     private var lostPaths: SrtlaLostPathCache?
@@ -195,8 +196,10 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         estimateLinkCapacity: Bool = false,
         preferConfirmedRetransmissions: Bool? = nil,
         earlyFailover: Bool = false,
-        lowDelayRetries: Bool = false
+        lowDelayRetries: Bool = false,
+        adaptiveHealth: Bool = false
     ) {
+        self.adaptiveHealth = adaptiveHealth && !passThrough
         self.lowDelayRetries = lowDelayRetries
         self.earlyFailover = earlyFailover
         self.preferConfirmedRetransmissions = preferConfirmedRetransmissions
@@ -507,6 +510,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         if preferResponsiveLinks, !passThrough {
             connection.health = SrtlaLinkHealth(now: .now, earlyFailover: earlyFailover)
         }
+        connection.adaptiveHealth = adaptiveHealth ? SrtlaAdaptiveLinkHealth(now: .now) : nil
         connection.refreshRegistration = refreshRegistration
         connection.adaptiveRegistration = adaptiveRegistration
         connection.rapidRegistration = rapidRegistration
@@ -654,7 +658,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
                 return SrtlaRemoteCandidate(score: score, deferred: false)
             }
             let deferred = isSrtlaPathDeferred(
-                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true,
+                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
+                    || connection.isDead(now: .now),
                 awaitingRegistration: connection.awaitingRegistration,
                 preferConfirmed: preferConfirmed
             )
@@ -671,7 +676,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         return selectSrtlaRetransmissionPath(links: remoteConnections) { connection in
             let score = connection.score()
             let stalled = score >= 0 && isSrtlaPathDeferred(
-                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true,
+                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
+                    || connection.isDead(now: .now),
                 awaitingRegistration: connection.awaitingRegistration,
                 preferConfirmed: preferConfirmed
             )

@@ -886,6 +886,119 @@ through the end of the window. A retry sent before path recognition or
 within 500 ms of path retirement is a timing clue. The logs cannot prove
 where an individual forwarded packet was lost.
 
+### Walking with a second phone
+
+Use these 24 s routes for a walking stream. Each phone has its own
+0–10 Mbps cellular uplink. The primary phone uses cellular directly.
+Its other path goes over local Wi-Fi to a second phone and then over
+that phone's cellular connection. The reverse path crosses those hops
+in the opposite order. The optional third phone uses its own relay path.
+
+- [walk-carriers](routes/walk-carriers.csv) keeps the hotspot's cellular
+  service strong through the primary phone's first tower handoff.
+- [walk-shared](routes/walk-shared.csv) limits both cellular links together
+  to model shared congestion. The limits are per-phone allocations on
+  a common schedule. The test does not implement a tower scheduler.
+- [walk-moblink](routes/walk-moblink.csv) adds a third phone with separate
+  local and cellular conditions. The relay is modeled at the packet level.
+  Moblink discovery and shared Wi-Fi airtime are outside this model.
+
+From `tools/srtla`, use the same video and rebind schedule on every run.
+The shell example needs a local IPv4 address on en0. Address changes
+happen at the relay. The phones, radio technologies and tower handoffs
+are simulated. No live carrier data is required.
+
+```sh
+./field.py --video kabukicho
+out=$(mktemp -d)
+ip=$(ipconfig getifaddr en0)
+./harness.py --trace routes/walk-carriers.csv --seconds 24 --seed 1301 \
+    --video .build/field/kabukicho.webm --video-kbps 8000 --latency 2000 \
+    --rebind "4.65:phone@$ip,11.3:hotspot@$ip,15.6:hotspot@127.0.0.1,16.4:phone@127.0.0.1" \
+    --receiver belabox-patched --reconnect --mode retry --abr surge \
+    --rapid-registration --keyframe-seconds 2 --recovery-keyframes --packets --out "$out"
+```
+
+In a standard trace, pair a link such as `hotspot` with `hotspot.wifi`
+to add a serial local hop. Use the base link name for address changes.
+Each hop has a separate rate, queue, propagation delay, jitter and burst
+loss process per direction. The handoff to the second queue preserves FIFO
+order and evaluates that hop at the arrival time. The logical path is
+down if either uplink is down. Check `attempt-1/hops.csv` for the individual
+hop decisions, including control traffic. The packet and timeline files
+still refer to the end-to-end logical link.
+
+In all three traces Wi-Fi drops at 7 s while the tethered phone has
+10 Mbps of cellular capacity. At 10.7 s the cellular uplink drops with
+healthy local Wi-Fi. Both primary uplinks go dark at 14.3 s on entering
+a building. The tethered phone returns at 15.6 s, followed by the primary
+phone at 16.4 s. The optional relay comes back at 16 s. For stationary or
+vehicle testing, the recorded 5G and Starlink routes remain available.
+
+### Sweeping SRT latency on changing uplinks
+
+From `tools/srtla`, generate a 24-second walk with two or three links.
+The link rates sum to at most 10 Mbps. Each seed changes the link shares,
+fade order, RTT, jitter, loss, burst size, queue size, blackout duration and
+return order. Capacity changes in half-second steps. Links return one second
+apart, and the first one back briefly drops again. The end is stable at
+10 Mbps. This is a synthetic stress test. To use recorded throughput instead,
+substitute `.build/field/cell-fade.csv` and 36 seconds.
+
+```sh
+./field.py --video kabukicho
+out=$(mktemp -d)
+for seed in 1201 1202; do
+    ./fuzz.py --journey --links "$((3 - seed % 2))" --seconds 24 --seed "$seed" --out "$out/$seed.csv"
+    for ms in 1000 1500 2000 2500 3000 250 500 750 4000; do
+        run="$out/run-$seed-$ms"
+        ./harness.py --trace "$out/$seed.csv" --seconds 24 --seed "$seed" \
+            --video .build/field/kabukicho.webm --video-kbps 8000 --latency "$ms" \
+            --reconnect --receiver belabox-patched --mode retry --abr surge \
+            --rapid-registration --keyframe-seconds 2 --recovery-keyframes \
+            --packets --out "$run" || test -s "$run/recovery.json" || exit 1
+    done
+done
+./compare_recovery.py "$out"/run-* --latency-sweep --out "$out/latency.csv"
+```
+
+Check every run's attempt status. A failed recovery check still produces a
+report and belongs in the comparison. Use the same seeds for every setting.
+`--latency-sweep` groups by latency and checks the target, trace, source
+hash, receiver and rebind schedule within each seed. Different seeds may
+use different video targets. In that case the pooled target column is blank.
+Use `--grid` for a full crossing of bitrate and latency. Each run's
+`p95_ms` measures packet enqueue to receiver read, including the SRT buffer.
+`mean_attempt_p95_ms` averages those percentiles across attempts. It excludes
+camera capture, encoding and player delay. Compare equal sets of traces and
+inspect startup time, post-start damage, time on clips and strict recovery
+separately. A pass can include a long glitch before the clean tail.
+
+### Testing recovery strategies independently
+
+Start with the command above. Keep the 2 s keyframe interval, immediate
+recovery keyframes, rapid registration and retry routing for each variant.
+All new controls are opt-in. The app defaults are unchanged.
+
+| Change | Behavior | Evidence |
+| --- | --- | --- |
+| Add `--second-chance` | On stalled ACKs, repeated loss or re-registration, reconsider previously retransmitted packets with time left before playout. At most one extra retry per packet, four per event and eight in a burst, refilling at 16 per second. | `second_chance_sent` only counts extra sends. Registration replay and confirmed routing remain independent. |
+| Add `--adaptive-health` | Reduce a path's score for loss under queue pressure or large RTT variation. Set aside paths with packets in flight and prolonged silence. Keep the ordinary stall checks and fallback path. | Compare per-link traffic in `timeline.csv` and retries in `packets.csv`. |
+| Replace Surge with `--abr accelerated` | After a severe cut, require at least one second of low pressure and sufficient estimated send rate before a larger step. Back off after an overshoot. | Search `attempt-1/stream.log` for `ABR accelerated step` and `ABR accelerated overshoot`. |
+| Replace Surge with `--abr catchup` | Keep Surge and allow a 40% step toward the prior ceiling when the one-second rate estimate lags a sustained recovery. Cap the step by the current send-rate estimate and pause to observe feedback. | Search for `ABR catchup step` and compare against `bitrate.csv`. Neither controller can observe true available capacity. |
+| Add `--media-recovery` | Arm on sender drops or an overdue queue. Request a keyframe on fresh ACK progress with playout headroom. Share the one-second cooldown with ordinary recovery requests. | Compare `keyframe_stats.damage`, `keyframe_requests` and `verified_video_keyframes`. |
+
+For the 800/2000 switcher, `switcher.media_guard` simulates an additional
+receiver check after decoding. After nine consecutive missing or damaged
+frames it hides the live feed until 30 consecutive frames pass. The switch
+takes effect on the next frame and can only hide time the bitrate policy
+would have shown. The separate `high_rate_bad_frames` count measures damage
+during live seconds receiving at least 2 Mbps before this extra check.
+The guard uses the encoded reference and the test tone. It cannot run on
+an ordinary player without those inputs. The sender receives no feedback
+from this offline analysis. A clean transport match also says nothing about
+the picture quality lost during encoding.
+
 ## Long runs
 
 ```sh

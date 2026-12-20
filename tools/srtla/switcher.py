@@ -111,21 +111,53 @@ def delivery_rates(sizes, seconds):
     return [(sizes[i] if i < len(sizes) else 0) * 8 / 1000 for i in range(seconds)]
 
 
+def media_guard(states, rates, first_frame, verified):
+    good = bad = displayed = damaged = hidden = high_rate_bad = 0
+    blocked = False
+    events = []
+    for frame in range(30 * len(states)):
+        index = frame // 30
+        valid = first_frame + frame in verified
+        if states[index]:
+            if not valid and rates[index] >= 2000:
+                high_rate_bad += 1
+            if blocked:
+                hidden += 1
+            elif valid:
+                displayed += 1
+            else:
+                damaged += 1
+        good = good + 1 if valid else 0
+        bad = bad + 1 if not valid else 0
+        if not blocked and bad == 9:
+            blocked = True
+            events.append((frame + 1, "hide"))
+        elif blocked and good == 30:
+            blocked = False
+            events.append((frame + 1, "clear"))
+    return dict(verified_live_frames=displayed, unverified_live_frames=damaged,
+                additional_clip_frames=hidden, high_rate_bad_frames=high_rate_bad, events=events)
+
+
 def recovery_switches(sizes, seconds, first_frame, verified):
     rates = delivery_rates(sizes, seconds)
     good = [sum(frame in verified for frame in range(start, start + 30))
             for start in range(first_frame, first_frame + seconds * 30, 30)]
     results = []
+    guard = None
     for cutoff, resume in ((800, 800), (1200, 1200), (1500, 1500), (2000, 2000), (800, 2000)):
         states, events, _ = switch_timeline(rates, cutoff, 1, 3, resume - cutoff)
+        if (cutoff, resume) == (800, 2000):
+            guard = media_guard(states, rates, first_frame, verified)
         live_frames = sum(count for count, live in zip(good, states) if live)
         results.append(dict(cutoff_kbps=cutoff, return_kbps=resume, below_s=sum(r < cutoff for r in rates),
                             clips_s=seconds - sum(states), verified_live_frames=live_frames,
                             unverified_live_frames=sum(states) * 30 - live_frames, events=events))
-    return dict(seconds=seconds, cut_seconds=1, return_seconds=3, policies=results)
+    return dict(seconds=seconds, cut_seconds=1, return_seconds=3, policies=results,
+                media_guard=guard)
 
 
-def match_runs(runs, recovery=False, grid=False):
+def match_runs(runs, recovery=False, grid=False, latency_sweep=False):
     groups = defaultdict(set)
     settings = {}
     reports = {}
@@ -139,7 +171,8 @@ def match_runs(runs, recovery=False, grid=False):
             route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
-        for key, label in (("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),
+        for key, label in (("second_chance", "second-chance"), ("adaptive_health", "adaptive-health"),
+                           ("media_recovery", "media-recovery"), ("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),
                            ("link_replay", "link-replay"), ("hybrid_keyframes", "hybrid-idr"),
                            ("capacity_replay", "capacity-replay"), ("settled_keyframes", "settled-idr"),
                            ("rapid_registration", "rapid-reg"), ("resume_repair", "resume-repair"),
@@ -156,7 +189,10 @@ def match_runs(runs, recovery=False, grid=False):
         policy = mode, report["abr"]
         common = report["seconds"], report["receiver"], report["source_sha256"]
         settings_pair = report["video_kbps"], report["latency_ms"]
-        if grid:
+        if latency_sweep:
+            policy += (report["latency_ms"],)
+            common += (report["video_kbps"],)
+        elif grid:
             policy += settings_pair
         else:
             common += settings_pair

@@ -17,6 +17,9 @@ final class ReboundController {
     private let target: Int64
     private let latencyMs: Double
     private let surge: Bool
+    private let catchUp: Bool
+    private(set) var catchUpSteps = 0
+    private let accelerated: Bool
     private(set) var bitrate: Int64
     private(set) var state = "start"
     private(set) var baseRtt = 0.0
@@ -35,11 +38,25 @@ final class ReboundController {
     private var drained = false
     private var surging = false
     private var confirmTicks = 0
+    private var evidenceTicks = 0
+    private var accelerating = false
+    private var ticksSinceAcceleration = 0
+    private(set) var accelerations = 0
+    private(set) var overshoots = 0
+    private(set) var lastAcceleration: (from: Int64, to: Int64, evidence: Int)?
 
-    init(target: UInt32, latencyMs: Int32, start: Int64 = adaptiveBitrateStart, surge: Bool = false) {
+    private var tracksCollapse: Bool {
+        surge || accelerated
+    }
+
+    init(target: UInt32, latencyMs: Int32, start: Int64 = adaptiveBitrateStart, surge: Bool = false,
+         accelerated: Bool = false, catchUp: Bool = false)
+    {
         self.target = Int64(target)
         self.latencyMs = Double(max(latencyMs, 100))
-        self.surge = surge
+        self.surge = surge || catchUp
+        self.catchUp = catchUp
+        self.accelerated = accelerated
         bitrate = min(Int64(target), start)
     }
 
@@ -63,11 +80,12 @@ final class ReboundController {
         let quiet = !rising && !newDrops && lossRatio < 0.05 && backlog < latencyMs * 0.15
         stableTicks = quiet ? stableTicks + 1 : 0
         let persistentDelay = queueMs > delayLimit && stableTicks < 5
-        let draining = surge && !newDrops && !rising && previousPending.map {
+        let draining = tracksCollapse && !newDrops && !rising && previousPending.map {
             Double(sample.pendingMs) < Double($0) - max(20, Double($0) * 0.05)
         } ?? false
         previousPending = sample.pendingMs
-        if surge, collapsePeak > 0,
+        trackEvidence(sample, quiet: quiet, backlog: backlog, delayLimit: delayLimit)
+        if tracksCollapse, collapsePeak > 0,
            draining || (quiet && backlog < latencyMs * 0.1 && queueMs < delayLimit * 0.5)
         {
             drained = true
@@ -125,13 +143,17 @@ final class ReboundController {
             holdTicks -= 1
             return
         }
-        if surge {
-            if surging {
+        if accelerating, ticksSinceAcceleration <= Self.overshootWindow {
+            overshoots = min(overshoots + 1, 2)
+        }
+        if tracksCollapse {
+            if surging || accelerating {
                 collapsePeak = bitrate
             } else if reason == "severe" {
                 collapsePeak = max(collapsePeak, bitrate)
             }
             surging = false
+            accelerating = false
             drained = false
         }
         ceiling = max(ceiling, bitrate)
@@ -168,11 +190,33 @@ final class ReboundController {
         if let sent = sample.transportBps, sent > 0 {
             next = min(next, max(sent * 2, sent + 500_000))
         }
+        let ordinary = next
         if let step = surgeStep(sample), step > next {
             next = step
             state = "surge"
             surging = true
             confirmTicks = max(1, Int((max(smoothRtt, baseRtt) / 1000 / Self.interval).rounded(.up)) - 1)
+        } else if let step = acceleratedStep(sample), step > next {
+            lastAcceleration = (from: bitrate, to: min(target, step), evidence: evidenceTicks)
+            next = step
+            state = "accelerate"
+            accelerating = true
+            accelerations += 1
+            ticksSinceAcceleration = 0
+            evidenceTicks = 0
+            confirmTicks = max(2, Int((max(smoothRtt, baseRtt) * 2 / 1000 / Self.interval).rounded(.up)))
+        }
+        if catchUp, recovering, stableTicks >= 4, next == ordinary, bitrate < ceiling,
+           sample.sendMbps * 1e6 >= Double(bitrate) * 0.75,
+           Double(sample.pendingMs) - sample.rttMs < min(100, latencyMs * 0.08)
+        {
+            let step = min(ceiling, target, bitrate * 7 / 5, Int64(sample.sendMbps * 1_600_000))
+            if step > next {
+                catchUpSteps += 1
+                next = step
+                state = "catchup"
+                confirmTicks = max(1, Int((smoothRtt / 1000 / Self.interval).rounded(.up)))
+            }
         }
         bitrate = min(target, max(bitrate, next))
     }
@@ -193,5 +237,49 @@ final class ReboundController {
         }
         let step = max(Int64(Double(bitrate) * 1.5), bitrate + (goal - bitrate) / 2, bitrate + 250_000)
         return min(goal, Int64(max(sent * 2, sent + 500_000)), step)
+    }
+
+    private static let overshootWindow = 25
+
+    private func estimatedSendBps(_ sample: ReboundSample) -> Double {
+        let send = sample.sendMbps * 1e6
+        guard let transport = sample.transportBps, transport > 0 else {
+            return send
+        }
+        return min(send, Double(transport))
+    }
+
+    private func trackEvidence(_ sample: ReboundSample, quiet: Bool, backlog: Double, delayLimit: Double) {
+        guard accelerated else { return }
+        ticksSinceAcceleration += 1
+        let healthy = quiet && backlog < latencyMs * 0.1 && queueMs < delayLimit * 0.5
+            && estimatedSendBps(sample) >= Double(bitrate) * 0.9
+        evidenceTicks = collapsePeak > 0 && healthy ? evidenceTicks + 1 : 0
+    }
+
+    private var requiredEvidence: Int {
+        let rttTicks = Int((max(smoothRtt, baseRtt) * 2 / 1000 / Self.interval).rounded(.up))
+        return max(5, rttTicks) << overshoots
+    }
+
+    private func acceleratedStep(_ sample: ReboundSample) -> Int64? {
+        guard accelerated, collapsePeak > 0, drained, stableTicks >= 3 else {
+            return nil
+        }
+        let goal = min(target, collapsePeak * (overshoots > 0 ? 70 : 80) / 100)
+        guard bitrate < goal else {
+            collapsePeak = 0
+            accelerating = false
+            return nil
+        }
+        guard evidenceTicks >= requiredEvidence else {
+            return nil
+        }
+        let delivered = estimatedSendBps(sample)
+        guard delivered >= Double(bitrate) * 0.9 else {
+            return nil
+        }
+        let step = max(Int64(Double(bitrate) * 1.35), bitrate + (goal - bitrate) / 3, bitrate + 200_000)
+        return min(goal, Int64(delivered * 1.5), step)
     }
 }

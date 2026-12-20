@@ -30,6 +30,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private var hybrid: HybridController?
     private var rebound: ReboundController?
     private var ticks = 0
+    private var accelerations = 0
+    private var overshoots = 0
     private var handshakeMs = 0.0
 
     init(input: String, output: String, latency: UInt16) {
@@ -56,6 +58,10 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             rebound = ReboundController(target: target, latencyMs: self.latency)
         } else if mode == "surge" {
             rebound = ReboundController(target: target, latencyMs: self.latency, surge: true)
+        } else if mode == "catchup" {
+            rebound = ReboundController(target: target, latencyMs: self.latency, catchUp: true)
+        } else if mode == "accelerated" {
+            rebound = ReboundController(target: target, latencyMs: self.latency, accelerated: true)
         } else if mode == "belabox" {
             algorithm = AdaptiveBitrateSrtBelabox(targetBitrate: target, delegate: self)
         } else if ["adaptive", "early", "recovery", "roam", "ladder", "survival"].contains(mode) {
@@ -96,7 +102,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     private func startController(client: SrtlaClient, stream: Stream) {
-        let interval = ["fight", "calibrated", "rebound", "surge"].contains(mode) ? 0.2 : 0.02
+        let interval = ["fight", "calibrated", "rebound", "surge", "accelerated", "catchup"].contains(mode) ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
             self.updateController(client: client, stats: stream.stats(), interval: interval,
@@ -118,6 +124,10 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
                 transportBps: ticks > Int(1 / interval) ? transport : nil
             ))
             requestWord.mutate { $0 = VideoTier.full.request(bitrate: UInt32(min(Int64(target), bitrate))) }
+            if rebound.state == "catchup" {
+                logger.info("ABR catchup step \(rebound.catchUpSteps) to \(bitrate / 1000) kbps at tick \(ticks)")
+            }
+            logAcceleration(rebound)
             return
         }
         let rtt = mode == "calibrated"
@@ -128,6 +138,19 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             transportBitrate: transport, latency: latency,
             mbpsSendRate: stats.mbpsSendRate, relaxed: false
         ))
+    }
+
+    private func logAcceleration(_ rebound: ReboundController) {
+        if rebound.accelerations > accelerations, let step = rebound.lastAcceleration {
+            logger.info("ABR accelerated step \(rebound.accelerations): \(step.from / 1000) -> "
+                + "\(step.to / 1000) kbps after \(step.evidence) evidence ticks at tick \(ticks)")
+        }
+        if rebound.overshoots > overshoots {
+            logger.info("ABR accelerated overshoot \(rebound.overshoots): cut to \(rebound.bitrate / 1000) kbps "
+                + "(\(rebound.state)) at tick \(ticks), backing off")
+        }
+        accelerations = rebound.accelerations
+        overshoots = rebound.overshoots
     }
 
     private func startAdaptive(_ adaptive: AdaptiveController, client: SrtlaClient, stream: Stream) throws {

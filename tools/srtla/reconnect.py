@@ -49,7 +49,7 @@ def recover(args, profiles, report, lines, transport):
         try:
             result = transport(args, "trace", profiles, None, folder)
             event.update(status="drained", sent=result["sent"], received=result["received"])
-            for key in ("keyframe_stats", "paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
+            for key in ("second_chance_sent", "keyframe_stats", "paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
                         "sender_drops", "max_gap_ms", "p95_ms"):
                 if key in result:
                     event[key] = result[key]
@@ -289,6 +289,14 @@ def finish(args, profiles, report, lines):
                 clips = switches["policies"][-1]["clips_s"]
                 lines.append(f"  - Simulated clips for {clips} of {seconds} complete seconds after first delivery "
                              "(cut below 800 kbps for 1 s, return at 2000 kbps for 3 s).")
+                guard = switches["media_guard"]
+                lines.append(f"  - {guard['high_rate_bad_frames'] / 30:.2f} s of damaged live A/V in bins at or above "
+                             f"2000 kbps. A simulated decoder guard would add {guard['additional_clip_frames'] / 30:.2f} s "
+                             f"of clips and leave {guard['unverified_live_frames'] / 30:.2f} s of damaged live A/V.")
+        if report.get("second_chance"):
+            lines.append(f"  - Sent {event.get('second_chance_sent', 0)} second-chance retransmissions.")
+        if report.get("media_recovery"):
+            lines.append(f"  - Requested {event.get('keyframe_stats', {}).get('damage', 0)} damage-triggered keyframes.")
         if report.get("hybrid_keyframes") and (stats := event.get("keyframe_stats")):
             lines.append(f"  - Hybrid keyframe requests included {stats['immediate']} immediate and "
                          f"{stats['deferred']} deferred.")

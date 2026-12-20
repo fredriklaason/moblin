@@ -161,11 +161,62 @@ def single_rows(rng, seconds, links):
     return rows
 
 
-def generate(path, seconds, seed, links, overlap=False):
+def journey_rows(rng, seconds, links):
+    base = healthy_links(links)
+    rows = []
+    order = rng.sample(range(links), links)
+    tunnel = rng.randint(16, 21)
+    restore = tunnel + rng.randint(1, 4)
+    leave = [rng.randint(6, 10) + 2 * order.index(i) for i in range(links)]
+    back = [restore + 2 * i for i in range(links)]
+    rng.shuffle(back)
+    strength = [1.0] * links
+    weights = [rng.uniform(0.7, 1.3) for _ in base]
+    for tick in range(2 * seconds):
+        rates = []
+        for i in range(links):
+            if tick < leave[i] or tick >= restore + 13:
+                strength[i] = 1.0
+            elif tick < tunnel:
+                strength[i] = max(0.0, min(1.0, strength[i] * 0.6 + rng.uniform(-0.2, 0.32)))
+                if tick >= tunnel - 2 and i == order[0]:
+                    strength[i] = 0.0
+            elif tick < back[i]:
+                strength[i] = 0.0
+            else:
+                gain = rng.uniform(-0.15, 0.42) if tick > back[i] else rng.uniform(0.05, 0.2)
+                strength[i] = max(0.02, min(1.0, strength[i] + gain))
+                if tick == restore + 7 and i == back.index(restore):
+                    strength[i] = 0.0
+            rates.append(round(10000 * strength[i] * weights[i] / sum(weights)))
+        largest = rates.index(max(rates))
+        rates[largest] += min(0, 10000 - sum(rates))
+        if min(strength) == 1:
+            rates[largest] += 10000 - sum(rates)
+        for i, link in enumerate(base):
+            if not rates[i]:
+                rows.append(replace(link, second=tick / 2, up_mbps=0, down_mbps=0, fault="outage"))
+                continue
+            stress = 1 - strength[i]
+            rows.append(replace(link, second=tick / 2, up_mbps=rates[i] / 1000,
+                                down_mbps=round(4 + 26 * strength[i], 2),
+                                rtt_ms=round(link.rtt_ms + rng.uniform(65, 340) * stress),
+                                jitter_ms=round(3 + rng.uniform(15, 70) * stress),
+                                loss_pct=round(0.05 + rng.uniform(1, 6) * stress, 2),
+                                return_loss_pct=round(rng.uniform(0, 3) * stress, 2),
+                                burst=1 + round(5 * stress), queue_kb=round(80 + 120 * stress),
+                                fault="fade" if stress else "healthy"))
+    return rows
+
+
+def generate(path, seconds, seed, links, overlap=False, journey=False):
     if not 24 <= seconds <= 28800 or links not in (2, 3):
         raise ValueError("Use 24–28800 seconds and two or three links")
     rng = random.Random(seed)
-    rows = (overlap_rows if overlap else single_rows)(rng, seconds, links)
+    if overlap and journey:
+        raise ValueError("Choose either overlap or journey")
+    generator = journey_rows if journey else overlap_rows if overlap else single_rows
+    rows = generator(rng, seconds, links)
     with path.open("w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow([*Sample.__annotations__, *FaultSample.__annotations__])
@@ -178,7 +229,9 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--seed", type=int, default=19)
     parser.add_argument("--links", type=int, choices=[2, 3], default=3)
-    parser.add_argument("--overlap", action="store_true",
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument("--journey", action="store_true", help="Seeded 0–10 Mbps uplink collapse and staggered return")
+    kind.add_argument("--overlap", action="store_true",
                         help="Overlapping Wi-Fi loss, cellular overload and ACK blackout on different links")
     args = parser.parse_args()
-    generate(args.out, args.seconds, args.seed, args.links, args.overlap)
+    generate(args.out, args.seconds, args.seed, args.links, args.overlap, args.journey)

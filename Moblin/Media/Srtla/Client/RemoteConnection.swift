@@ -233,6 +233,107 @@ struct SrtlaAdaptiveRegistrationRefresh {
     }
 }
 
+enum SrtlaLinkCondition: Equatable {
+    case healthy
+    case jittery
+    case congested
+    case dead
+}
+
+struct SrtlaAdaptiveLinkHealth {
+    private var lastConfirmation: ContinuousClock.Instant
+    private var lastProbe: ContinuousClock.Instant?
+    private var smoothedRttMs = 0.0
+    private var rttVarianceMs = 0.0
+    private var rttFloorMs: Double?
+    private var hasRtt = false
+    private var lossRate = 0.0
+    private let lossGain = 1.0 / 16
+
+    init(now: ContinuousClock.Instant) {
+        lastConfirmation = now
+    }
+
+    mutating func recordDelivery(now: ContinuousClock.Instant) {
+        lastConfirmation = now
+        lossRate *= 1 - lossGain
+    }
+
+    mutating func confirm(now: ContinuousClock.Instant) {
+        lastConfirmation = now
+    }
+
+    mutating func recordLoss() {
+        lossRate = lossRate * (1 - lossGain) + lossGain
+    }
+
+    mutating func recordRtt(ms: Int, now: ContinuousClock.Instant) {
+        let sample = Double(max(ms, 0))
+        lastConfirmation = now
+        if hasRtt {
+            rttVarianceMs = 0.75 * rttVarianceMs + 0.25 * abs(smoothedRttMs - sample)
+            smoothedRttMs = 0.875 * smoothedRttMs + 0.125 * sample
+        } else {
+            smoothedRttMs = sample
+            rttVarianceMs = sample / 2
+            hasRtt = true
+        }
+        rttFloorMs = min(rttFloorMs ?? sample, sample)
+    }
+
+    var rttMs: Int {
+        Int(smoothedRttMs)
+    }
+
+    var jitterMs: Int {
+        Int(rttVarianceMs)
+    }
+
+    func silenceLimit() -> Duration {
+        .milliseconds(Int(max(300, smoothedRttMs + 4 * rttVarianceMs + 100)))
+    }
+
+    func condition(now: ContinuousClock.Instant, inFlight: Int, window: Int) -> SrtlaLinkCondition {
+        if inFlight > 0, lastConfirmation.duration(to: now) >= silenceLimit() {
+            return .dead
+        }
+        let floor = rttFloorMs ?? smoothedRttMs
+        let queued = hasRtt && smoothedRttMs > max(2 * floor, floor + 50)
+        let full = window > 0 && inFlight >= window
+        if lossRate >= 0.1 || (lossRate >= 0.02 && (queued || full)) || (full && queued) {
+            return .congested
+        }
+        if hasRtt, rttVarianceMs >= max(40, smoothedRttMs / 2) || smoothedRttMs >= 500 {
+            return .jittery
+        }
+        return .healthy
+    }
+
+    func adjustedScore(_ score: Int, condition: SrtlaLinkCondition) -> Int {
+        guard score > 0 else {
+            return score
+        }
+        switch condition {
+        case .healthy:
+            return score
+        case .jittery:
+            return max(1, score * 2 / 3)
+        case .congested:
+            return max(1, score / 3)
+        case .dead:
+            return 0
+        }
+    }
+
+    mutating func shouldProbe(now: ContinuousClock.Instant) -> Bool {
+        if let lastProbe, lastProbe.duration(to: now) < .milliseconds(100) {
+            return false
+        }
+        lastProbe = now
+        return true
+    }
+}
+
 class RemoteConnection: @unchecked Sendable {
     var refreshRegistration = false
     var adaptiveRegistration = false
@@ -244,6 +345,7 @@ class RemoteConnection: @unchecked Sendable {
     private var refreshTimer: SimpleTimer?
     private var refresh = SrtlaRegistrationRefresh()
     var health: SrtlaLinkHealth?
+    var adaptiveHealth: SrtlaAdaptiveLinkHealth?
     var type: NWInterface.InterfaceType?
     private var connection: NWConnection? {
         didSet {
@@ -370,6 +472,27 @@ class RemoteConnection: @unchecked Sendable {
     }
 
     func score() -> Int {
+        let score = baseScore()
+        guard let adaptiveHealth else {
+            return score
+        }
+        return adaptiveHealth.adjustedScore(score, condition: linkCondition(now: .now))
+    }
+
+    func linkCondition(now: ContinuousClock.Instant) -> SrtlaLinkCondition {
+        guard let adaptiveHealth else {
+            return .healthy
+        }
+        return adaptiveHealth.condition(now: now,
+                                        inFlight: packetsInFlight.count,
+                                        window: windowSize / windowMultiply)
+    }
+
+    func isDead(now: ContinuousClock.Instant) -> Bool {
+        adaptiveHealth != nil && linkCondition(now: now) == .dead
+    }
+
+    private func baseScore() -> Int {
         guard isRegistered, !adaptiveRegistration || !registrationStatus.rejected else {
             return -1
         }
@@ -407,7 +530,7 @@ class RemoteConnection: @unchecked Sendable {
     }
 
     func probeStalledLink() {
-        if health?.shouldProbe(now: .now) == true {
+        if (adaptiveHealth?.shouldProbe(now: .now) ?? health?.shouldProbe(now: .now)) == true {
             sendSrtlaKeepalive()
         }
     }
@@ -444,6 +567,7 @@ class RemoteConnection: @unchecked Sendable {
             return false
         }
         health?.recordLoss()
+        adaptiveHealth?.recordLoss()
         windowSize = max(windowSize - windowDecrement, windowMinimum * windowMultiply)
         return true
     }
@@ -518,6 +642,9 @@ class RemoteConnection: @unchecked Sendable {
             windowSize = windowDefault * windowMultiply
             if estimateCapacity {
                 capacity = SrtlaLinkCapacity()
+            }
+            if adaptiveHealth != nil {
+                adaptiveHealth = SrtlaAdaptiveLinkHealth(now: .now)
             }
             if type == nil {
                 self.state = .registered
@@ -608,7 +735,7 @@ class RemoteConnection: @unchecked Sendable {
     private func startRegistration() {
         sendSrtlaReg2()
         state = .waitForRegisterResponse
-        if health != nil || adaptiveRegistration {
+        if health != nil || adaptiveHealth != nil || adaptiveRegistration {
             keepaliveTimer.startPeriodic(interval: 0.5) { [weak self] in
                 guard let self, self.state == .waitForRegisterResponse else {
                     return
@@ -663,6 +790,7 @@ class RemoteConnection: @unchecked Sendable {
         if estimateCapacity {
             capacity.update(rttUs: UInt32(rtt) * 1000, now: .now)
         }
+        adaptiveHealth?.recordRtt(ms: rtt, now: .now)
     }
 
     private func handleSrtlaAck(packet: Data) {
@@ -673,8 +801,11 @@ class RemoteConnection: @unchecked Sendable {
         health?.confirm(now: .now)
         for offset in stride(from: 4, to: packet.count, by: 4) {
             let sn = packet.getUInt32Be(offset: offset)
-            if estimateCapacity, packetsInFlight.contains(sn) {
-                capacity.recordDelivery(now: .now)
+            if (estimateCapacity || adaptiveHealth != nil), packetsInFlight.contains(sn) {
+                if estimateCapacity {
+                    capacity.recordDelivery(now: .now)
+                }
+                adaptiveHealth?.recordDelivery(now: .now)
             }
             delegate?.remoteConnectionOnSrtlaAck(sn: sn)
         }
@@ -709,6 +840,7 @@ class RemoteConnection: @unchecked Sendable {
         }
         state = .registered
         health?.confirm(now: .now)
+        adaptiveHealth?.confirm(now: .now)
         delegate?.remoteConnectionOnRegistered(connection: self)
         connectTimer.stop()
         if adaptiveRegistration {

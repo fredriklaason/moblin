@@ -5,6 +5,10 @@ struct KeyframeRecovery {
     let latencyMs: Int64
     let settled: Bool
     let hybrid: Bool
+    var mediaRecovery = false
+    private var lastDrops: Int32 = 0
+    private var damaged = false
+    private(set) var damageRequests = 0
     private(set) var immediateRequests = 0
     private(set) var deferredRequests = 0
     private var lastProgress: ContinuousClock.Instant?
@@ -20,7 +24,7 @@ struct KeyframeRecovery {
         self.hybrid = hybrid
     }
 
-    mutating func feedback(ack: UInt32, pendingMs: Int64, rttMs: Int64, now: ContinuousClock.Instant) -> Bool {
+    mutating func feedback(ack: UInt32, pendingMs: Int64, rttMs: Int64, now: ContinuousClock.Instant, drops: Int32 = 0) -> Bool {
         guard previousAck.map({ isSrtSnAcked(sn: $0, ackSn: ack) }) ?? true else {
             return false
         }
@@ -29,6 +33,20 @@ struct KeyframeRecovery {
         lastProgress = now
         let stallPendingMs = max(300, latencyMs * 3 / 5)
         let atRisk = stalled && pendingMs >= stallPendingMs && pendingMs >= rttMs + 150
+        if mediaRecovery {
+            if drops > lastDrops || pendingMs >= latencyMs && pendingMs > rttMs + 100 {
+                damaged = true
+            }
+            lastDrops = drops
+            if damaged, !stalled, pendingMs + rttMs / 2 + 50 < latencyMs,
+               lastRequest.map({ $0.duration(to: now) >= .seconds(1) }) ?? true
+            {
+                damageRequests += 1
+                lastRequest = now
+                damaged = false
+                return true
+            }
+        }
         if hybrid {
             return hybridFeedback(atRisk: atRisk, stalled: stalled, stallPendingMs: stallPendingMs,
                                   pendingMs: pendingMs, rttMs: rttMs, now: now)
@@ -38,6 +56,7 @@ struct KeyframeRecovery {
                 return false
             }
             lastRequest = now
+            damaged = false
             return true
         }
         if atRisk, armedAt == nil {
@@ -100,6 +119,8 @@ struct KeyframeRecovery {
 }
 
 final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
+    private let secondChance = ProcessInfo.processInfo.environment["HARNESS_SECOND_CHANCE"] == "1"
+    private let replay = ProcessInfo.processInfo.environment["HARNESS_RESUME_REPAIR"] == "1"
     private let sender: SrtSender
     private var recovery: KeyframeRecovery?
     private let mode: String
@@ -129,9 +150,10 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         estimateLinkCapacity: ProcessInfo.processInfo.environment["HARNESS_LINK_REPLAY"] == "1",
         preferConfirmedRetransmissions: ["on": true, "off": false][
             ProcessInfo.processInfo.environment["HARNESS_CONFIRMED_RETRIES"] ?? "auto"
-        ],
+        ] ?? (secondChance && !replay ? false : nil),
         earlyFailover: ProcessInfo.processInfo.environment["HARNESS_EARLY_FAILOVER"] == "1",
-        lowDelayRetries: ProcessInfo.processInfo.environment["HARNESS_LOW_DELAY_RETRIES"] == "1"
+        lowDelayRetries: ProcessInfo.processInfo.environment["HARNESS_LOW_DELAY_RETRIES"] == "1",
+        adaptiveHealth: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_HEALTH"] == "1"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
@@ -141,6 +163,7 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
             recovery = KeyframeRecovery(latencyMs: Int64(latency), settled: true)
         } else if ProcessInfo.processInfo.environment["HARNESS_RECOVERY_KEYFRAMES"] == "1" {
             recovery = KeyframeRecovery(latencyMs: Int64(latency))
+            recovery?.mediaRecovery = ProcessInfo.processInfo.environment["HARNESS_MEDIA_RECOVERY"] == "1"
         }
         self.workload = workload
         self.live = live
@@ -152,15 +175,17 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
                            congestionAwareRepair: mode == "guarded",
                            retryHandshake: ProcessInfo.processInfo.environment["HARNESS_HANDSHAKE"] == "1",
                            bandwidthAware: ProcessInfo.processInfo.environment["HARNESS_PACED_REPLAY"] == "1",
-                           capacityReplay: ProcessInfo.processInfo.environment["HARNESS_CAPACITY_REPLAY"] == "1")
+                           capacityReplay: ProcessInfo.processInfo.environment["HARNESS_CAPACITY_REPLAY"] == "1",
+                           secondChance: secondChance)
         sender.delegate = self
     }
 
     func run(ports: [UInt16]) {
         let timeout: Double = ProcessInfo.processInfo.environment["HARNESS_RECOVERY"] == "1" ? 6 : 5
-        if ProcessInfo.processInfo.environment["HARNESS_RESUME_REPAIR"] == "1" {
+        if replay || secondChance {
             client.onRegistrationRefresh = { [weak self] link in
-                self?.sender.repairAfterRegistration(now: .now, link: link)
+                guard let self else { return }
+                sender.repairAfterRegistration(now: .now, link: link, retryOnly: !replay)
             }
         }
         client.start(uri: "srtla://127.0.0.1:\(ports[0])", timeout: timeout, dnsLookupStrategy: .system)
@@ -185,8 +210,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
             let now = ContinuousClock.now
             let pending = sender.oldestPendingPacketTime()?.duration(to: now).milliseconds ?? 0
             let ack = packet.getUInt32Be(offset: 16)
-            let rtt = Int64(stats().msRtt)
-            if recovery?.feedback(ack: ack, pendingMs: pending, rttMs: rtt, now: now) == true {
+            let performance = stats()
+            if recovery?.feedback(ack: ack, pendingMs: pending, rttMs: Int64(performance.msRtt),
+                                  now: now, drops: performance.pktSndDropTotal) == true {
                 live?.requestRecoveryKeyframe()
             }
         }
@@ -293,9 +319,14 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         srtlaClientQueue.sync { sender.repairSuppressed }
     }
 
+    func secondChanceCount() -> Int {
+        srtlaClientQueue.sync { sender.secondChanceCount }
+    }
+
     func keyframeStats() -> [String: Int] {
         srtlaClientQueue.sync {
-            ["immediate": recovery?.immediateRequests ?? 0, "deferred": recovery?.deferredRequests ?? 0]
+            ["immediate": recovery?.immediateRequests ?? 0, "deferred": recovery?.deferredRequests ?? 0,
+             "damage": recovery?.damageRequests ?? 0]
         }
     }
 

@@ -122,6 +122,37 @@ def incidents(routes):
     return groups
 
 
+class JourneyTests(unittest.TestCase):
+    def test_journeys_replay_staggered_outages_and_return_to_ten(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "journey.csv"
+            schedules = set()
+            for links, seed in itertools.product((2, 3), range(32)):
+                with self.subTest(links=links, seed=seed):
+                    generate(path, 24, seed, links, journey=True)
+                    routes = read_trace(path, 24)
+                    self.assertEqual(len(routes), links)
+                    initial = path.read_bytes()
+                    generate(path, 24, seed, links, journey=True)
+                    self.assertEqual(initial, path.read_bytes())
+                    groups = list(zip(*routes.values(), strict=True))
+                    rates = [sum(round(r.up_mbps * 1000) for r in rows) for rows in groups]
+                    self.assertEqual(len(rates), 48)
+                    self.assertEqual((rates[0], min(rates), max(rates), rates[-1]), (10000, 0, 10000, 10000))
+                    self.assertTrue(any(0 < rate < 1500 for rate in rates))
+                    last_blackout = max(i for i, rate in enumerate(rates) if rate == 0)
+                    returns = [next(i for i, row in enumerate(rows) if i > last_blackout and row.up_mbps)
+                               for rows in routes.values()]
+                    self.assertEqual(len(set(returns)), links)
+                    self.assertTrue(all(rate == 10000 for rate in rates[-10:]))
+                    schedules.add(tuple(returns))
+            self.assertGreater(len(schedules), 12)
+
+    def test_journey_and_overlap_are_exclusive(self):
+        with self.assertRaisesRegex(ValueError, "either overlap or journey"):
+            generate(None, 24, 1, 2, overlap=True, journey=True)
+
+
 class OverlapTests(unittest.TestCase):
     def trace(self, temp, seconds, seed, links):
         path = Path(temp) / f"{seconds}-{seed}-{links}.csv"

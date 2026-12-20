@@ -21,7 +21,7 @@ from pathlib import Path
 
 from field import credits
 from packets import PacketTrace, missing_evidence
-from radio import Direction, read_trace, roam
+from radio import Direction, Tether, TetherDirection, read_trace, roam
 from quality import compare, availability, measure_tone
 from record import Recorder
 from rebind import Rebinder, parse as rebind_events, unavailable
@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
-ABR_MODES = ("fight", "calibrated", "rebound", "surge", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
+ABR_MODES = ("fight", "calibrated", "rebound", "surge", "accelerated", "catchup", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
 MODES = ("classic", "experimental", "failover", "retry", "repair", "guarded")
 
 
@@ -162,8 +162,18 @@ def belabox(stack, port, log_path):
 
 def relay(proc, links, args, scenario, profiles, counts, folder, stack):
     names = list(profiles) or ["a", "b"]
-    paths = [{up: Direction(samples, up, f"{args.seed}/{name}/{up}") for up in (True, False)}
-             for name, samples in profiles.items()]
+    hop_log = None
+    if any(isinstance(rows, Tether) for rows in profiles.values()):
+        hop_log = csv.writer(stack.enter_context((folder / "hops.csv").open("w", newline="")))
+        hop_log.writerow(["second", "hop", "direction", "bytes", "queue_ms", "drop"])
+    paths = []
+    for name, samples in profiles.items():
+        path = {}
+        for up in (True, False):
+            seed = f"{args.seed}/{name}/{up}"
+            path[up] = (TetherDirection(samples, up, seed, hop_log) if isinstance(samples, Tether)
+                        else Direction(samples, up, seed))
+        paths.append(path)
     events = recoveries(profiles)
     pending = {name: deque() for name in names}
     for event in events:
@@ -387,7 +397,7 @@ def transport(args, scenario, profiles, counts, folder):
     folder.mkdir(exist_ok=True)
     source = media_source(args)
     output = folder / "received.ts"
-    for artifact in ("setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
+    for artifact in ("hops.csv", "setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
         (folder / artifact).unlink(missing_ok=True)
     with ExitStack() as stack:
         links = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(len(profiles) or 2)]
@@ -400,6 +410,9 @@ def transport(args, scenario, profiles, counts, folder):
         env["HARNESS_HANDSHAKE"] = str(int(args.retry_handshake))
         env["HARNESS_GROUP"] = str(int(args.recover_group))
         env["HARNESS_RESUME_REPAIR"] = str(int(args.resume_repair or args.paced_replay or args.capacity_replay or args.link_replay))
+        env["HARNESS_SECOND_CHANCE"] = str(int(args.second_chance))
+        env["HARNESS_ADAPTIVE_HEALTH"] = str(int(args.adaptive_health))
+        env["HARNESS_MEDIA_RECOVERY"] = str(int(args.media_recovery))
         env["HARNESS_CONFIRMED_RETRIES"] = {None: "auto", True: "on", False: "off"}[args.confirmed_retries]
         env["HARNESS_LOW_DELAY_RETRIES"] = str(int(args.low_delay_retries))
         env["HARNESS_EARLY_FAILOVER"] = str(int(args.early_failover))
@@ -531,6 +544,9 @@ def main():
     choice.add_argument("--trace", type=Path)
     choice.add_argument("--soak", action="store_true")
     registration = parser.add_mutually_exclusive_group()
+    parser.add_argument("--second-chance", action="store_true", help="Retry overdue retransmissions within playout budget")
+    parser.add_argument("--adaptive-health", action="store_true", help="Score path loss, RTT variation and silence")
+    parser.add_argument("--media-recovery", action="store_true", help="Request a keyframe after probable frame damage")
     parser.add_argument("--confirmed-retries", action=argparse.BooleanOptionalAction, default=None,
                         help="Override the replay policy's preference for registration-confirmed retry paths")
     parser.add_argument("--low-delay-retries", action="store_true",
@@ -577,6 +593,12 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
+    if args.media_recovery and not args.recovery_keyframes:
+        parser.error("--media-recovery requires --recovery-keyframes")
+    if args.second_chance and args.mode == "experimental":
+        parser.error("--second-chance requires the Swift sender")
+    if args.adaptive_health and args.mode not in ("retry", "failover", "guarded", "repair"):
+        parser.error("--adaptive-health requires link health tracking")
     if args.confirmed_retries is not None and not (args.rapid_registration or args.adaptive_registration or
                                                args.refresh_registration or args.recover_group):
         parser.error("--confirmed-retries and --no-confirmed-retries require registration refresh")
@@ -689,7 +711,8 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(low_delay_retries=args.low_delay_retries,
+    report = dict(second_chance=args.second_chance, adaptive_health=args.adaptive_health,
+                  media_recovery=args.media_recovery, low_delay_retries=args.low_delay_retries,
                   confirmed_retries=args.confirmed_retries, early_failover=args.early_failover,
                   link_replay=args.link_replay, hybrid_keyframes=args.hybrid_keyframes,
                   paced_replay=args.paced_replay, capacity_replay=args.capacity_replay,

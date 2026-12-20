@@ -24,6 +24,24 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(policy["below_s"], 4)
         self.assertEqual(policy["clips_s"], 3)
 
+    def test_guard_detects_high_bitrate_damage_and_waits_for_clean_return(self):
+        clean = set(range(7, 37)) | set(range(52, 127))
+        result = recovery_switches([500000] * 4, 4, 7, clean)
+        self.assertEqual(result["policies"][-1]["clips_s"], 0)
+        self.assertEqual(result["media_guard"], dict(
+            verified_live_frames=75, unverified_live_frames=9, additional_clip_frames=36,
+            high_rate_bad_frames=15, events=[(39, "hide"), (75, "clear")]))
+
+    def test_guard_respects_existing_clips_and_ignores_short_damage(self):
+        clean = set(range(8, 30))
+        result = recovery_switches([0, 0, 0], 3, 0, clean)
+        guard = result["media_guard"]
+        self.assertEqual(result["policies"][-1]["clips_s"], 2)
+        self.assertEqual(guard["events"], [(39, "hide")])
+        self.assertEqual(guard["additional_clip_frames"], 0)
+        self.assertEqual(guard["high_rate_bad_frames"], 0)
+        self.assertEqual(guard["unverified_live_frames"], 8)
+
     def test_delivery_is_counted_in_decimal_kbps_and_silence_is_zero(self):
         scores = [dict(transport_ssim_y="1", viewer_ssim_y="0.75")] * 90
         slots = set(range(60))
@@ -153,7 +171,8 @@ class MatchedRunsTests(unittest.TestCase):
     def test_matched_policies_keep_routing_independent_of_replay(self):
         folders = []
         for i, options in enumerate([{}, {"confirmed_retries": True}, {"early_failover": True},
-                                     {"low_delay_retries": True},
+                                     {"low_delay_retries": True}, {"second_chance": True},
+                                     {"adaptive_health": True}, {"media_recovery": True},
                                      {"link_replay": True}, {"link_replay": True, "confirmed_retries": False}]):
             folder = self.capture(str(i), "surge", 29)
             config = folder / "report.json"
@@ -161,7 +180,7 @@ class MatchedRunsTests(unittest.TestCase):
             report.update(rapid_registration=True, **options)
             config.write_text(json.dumps(report))
             folders.append(folder)
-        self.assertEqual(len(set(match_runs(folders).values())), 6)
+        self.assertEqual(len(set(match_runs(folders).values())), 9)
 
     def recovery(self, name, seed, sizes, delay=5):
         folder = self.capture(name, "surge", seed)
@@ -171,6 +190,26 @@ class MatchedRunsTests(unittest.TestCase):
                       verified_s=len(sizes), recovered=True)
         (folder / "recovery.json").write_text(json.dumps(report))
         return folder
+
+    def test_latency_sweep_keeps_target_matched_per_trace(self):
+        folders = []
+        for seed, target in [(1, 4500), (2, 8000)]:
+            for latency in [250, 4000]:
+                folder = self.recovery(f"{seed}-{latency}", seed, [250000, 0])
+                config = folder / "recovery.json"
+                report = json.loads(config.read_text())
+                report.update(video_kbps=target, latency_ms=latency)
+                config.write_text(json.dumps(report))
+                folders.append(folder)
+        rows = list(compare(folders, latency_sweep=True))
+        self.assertEqual({(r["latency_ms"], r["video_kbps"], r["runs"]) for r in rows},
+                         {(250, None, 2), (4000, None, 2)})
+        with self.assertRaisesRegex(ValueError, "same seeds"):
+            list(compare(folders[:-1], latency_sweep=True))
+        report.update(video_kbps=6000)
+        config.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "Different source"):
+            list(compare(folders, latency_sweep=True))
 
     def test_grid_separates_rates_and_latency_but_checks_the_route(self):
         folders = []
@@ -185,6 +224,11 @@ class MatchedRunsTests(unittest.TestCase):
             list(compare(folders))
         rows = list(compare(folders, grid=True))
         self.assertEqual(len(rows), 15)
+        guard = next(row for row in rows if row["cutoff_kbps"] == 800 and row["return_kbps"] == 2000)
+        self.assertEqual(guard["guard_verified_live_s"], 2)
+        self.assertEqual(guard["guard_extra_clips_s"], 0)
+        self.assertEqual(guard["bad_live_above_2mbps_s"], 0)
+        self.assertIsNone(next(row for row in rows if row["cutoff_kbps"] == 1500)["guard_verified_live_s"])
         self.assertEqual({(r["video_kbps"], r["latency_ms"]) for r in rows},
                          {(6000, 600), (6000, 1000), (10000, 1000)})
         for row in rows:

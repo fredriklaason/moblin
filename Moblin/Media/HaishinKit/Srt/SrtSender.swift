@@ -118,6 +118,8 @@ class SrtDataPacket {
     fileprivate var sequenceNumber: UInt32 = 0
     fileprivate var createdAt: ContinuousClock.Instant = .now
     fileprivate var retransmittedAt: ContinuousClock.Instant?
+    fileprivate var secondChanceUsed = false
+    fileprivate var secondChancePending = false
     var containsAudio: Bool = false
 
     init(payload: UnsafeRawBufferPointer) {
@@ -182,6 +184,82 @@ struct SrtHandshakeRetryPolicy {
             return nil
         }
         return min(0.25 * Double(1 << min(attempt, 2)), 1)
+    }
+}
+
+enum SrtSecondChanceEvidence {
+    case stalledAck
+    case registration
+    case repeatedLoss
+}
+
+struct SrtSecondChanceCandidate {
+    let sequenceNumber: UInt32
+    let createdAt: ContinuousClock.Instant
+    let retransmittedAt: ContinuousClock.Instant
+}
+
+struct SrtSecondChance {
+    static let maximumBurst = 8.0
+    static let refillPerSecond = 16.0
+    static let maximumPerEvent = 4
+    static let maximumScanned = 256
+    static let minimumSinceRetryUs: Int64 = 30000
+    static let deadlineMarginUs: Int64 = 30000
+    private var credit = maximumBurst
+    private var lastRefill: ContinuousClock.Instant?
+    private(set) var triggers = 0
+    private(set) var selected = 0
+
+    static func isEligible(ageUs: Int64, sinceRetryUs: Int64, rttUs: UInt32, latencyMs: UInt16) -> Bool {
+        let rtt = Int64(rttUs)
+        guard rtt > 0 else {
+            return false
+        }
+        guard sinceRetryUs >= max(minimumSinceRetryUs, rtt + rtt / 2) else {
+            return false
+        }
+        let deadline = Int64(latencyMs) * 1000 - rtt / 2 - deadlineMarginUs
+        return ageUs < deadline
+    }
+
+    mutating func select(evidence _: SrtSecondChanceEvidence,
+                         candidates: some Sequence<SrtSecondChanceCandidate>,
+                         now: ContinuousClock.Instant,
+                         rttUs: UInt32,
+                         latencyMs: UInt16) -> [UInt32]
+    {
+        refill(now: now)
+        guard credit >= 1 else {
+            return []
+        }
+        var result: [UInt32] = []
+        for candidate in candidates.prefix(Self.maximumScanned) {
+            guard result.count < Self.maximumPerEvent, credit >= 1 else {
+                break
+            }
+            let ageUs = candidate.createdAt.duration(to: now).microseconds
+            let sinceRetryUs = candidate.retransmittedAt.duration(to: now).microseconds
+            guard Self.isEligible(ageUs: ageUs, sinceRetryUs: sinceRetryUs, rttUs: rttUs, latencyMs: latencyMs)
+            else {
+                continue
+            }
+            credit -= 1
+            result.append(candidate.sequenceNumber)
+        }
+        if !result.isEmpty {
+            triggers += 1
+            selected += result.count
+        }
+        return result
+    }
+
+    private mutating func refill(now: ContinuousClock.Instant) {
+        if let lastRefill {
+            let elapsed = max(0, lastRefill.duration(to: now).seconds)
+            credit = min(Self.maximumBurst, credit + elapsed * Self.refillPerSecond)
+        }
+        lastRefill = now
     }
 }
 
@@ -560,6 +638,9 @@ class SrtSender: @unchecked Sendable {
     private var handshakePacket: Data?
     private var handshakeAttempt = 0
     private(set) var handshakeRetries = 0
+    private let secondChance: Bool
+    private var secondChancePolicy = SrtSecondChance()
+    private(set) var secondChanceCount = 0
 
     init(streamId: String?,
          latency: UInt16,
@@ -568,8 +649,10 @@ class SrtSender: @unchecked Sendable {
          congestionAwareRepair: Bool = false,
          retryHandshake: Bool = false,
          bandwidthAware: Bool = false,
-         capacityReplay: Bool = false)
+         capacityReplay: Bool = false,
+         secondChance: Bool = false)
     {
+        self.secondChance = secondChance
         self.capacityReplay = capacityReplay
         self.retryHandshake = retryHandshake
         self.bandwidthAware = bandwidthAware || capacityReplay
@@ -657,8 +740,11 @@ class SrtSender: @unchecked Sendable {
         }
     }
 
-    func repairAfterRegistration(now: ContinuousClock.Instant, link: SrtlaLinkEstimate? = nil) {
-        guard state == .connected, !packetsInFlight.isEmpty,
+    func repairAfterRegistration(now: ContinuousClock.Instant, link: SrtlaLinkEstimate? = nil, retryOnly: Bool = false) {
+        if state == .connected {
+            trySecondChance(evidence: .registration, now: now)
+        }
+        guard !retryOnly, state == .connected, !packetsInFlight.isEmpty,
               let ages = registrationRepair.window(now: now, lastFeedback: latestReceivedPacketTime,
                                                    rttUs: rttUs, latencyMs: latency)
         else {
@@ -716,6 +802,41 @@ class SrtSender: @unchecked Sendable {
             appendSequenceNumberToRetransmit(sequenceNumber)
         }
         repairRequests += released.count
+    }
+
+    private func trySecondChance(evidence: SrtSecondChanceEvidence, now: ContinuousClock.Instant) {
+        guard secondChance, !packetsInFlight.isEmpty else {
+            return
+        }
+        let candidates = packetsInFlight.prefix(SrtSecondChance.maximumScanned).lazy
+            .filter { [self] in
+                !$0.secondChanceUsed && !isQueuedForRetransmission($0.sequenceNumber)
+            }
+            .compactMap { packet -> SrtSecondChanceCandidate? in
+                guard let retransmittedAt = packet.retransmittedAt else {
+                    return nil
+                }
+                return SrtSecondChanceCandidate(sequenceNumber: packet.sequenceNumber,
+                                                createdAt: packet.createdAt,
+                                                retransmittedAt: retransmittedAt)
+            }
+        let selected = secondChancePolicy.select(evidence: evidence,
+                                                 candidates: candidates,
+                                                 now: now,
+                                                 rttUs: rttUs,
+                                                 latencyMs: latency)
+        for sequenceNumber in selected {
+            guard let packet = packetsInFlightBySequenceNumber[sequenceNumber] else {
+                continue
+            }
+            packet.secondChanceUsed = true
+            appendSequenceNumberToRetransmit(sequenceNumber, extra: true)
+        }
+    }
+
+    private func isQueuedForRetransmission(_ sequenceNumber: UInt32) -> Bool {
+        audioSequenceNumbersToRetransmit.contains(sequenceNumber)
+            || videoSequenceNumbersToRetransmit.contains(sequenceNumber)
     }
 
     private func observedPacketRate() -> Double {
@@ -825,13 +946,25 @@ class SrtSender: @unchecked Sendable {
             guard let packet = packetsInFlightBySequenceNumber[packetSequenceNumber] else {
                 continue
             }
+            let secondChancePending = packet.secondChancePending
+            packet.secondChancePending = false
             if let retransmittedAt = packet.retransmittedAt,
                retransmittedAt.duration(to: now) < .microseconds(rttUs)
             {
                 continue
             }
+            if secondChancePending, let retry = packet.retransmittedAt,
+               !SrtSecondChance.isEligible(ageUs: packet.createdAt.duration(to: now).microseconds,
+                                            sinceRetryUs: retry.duration(to: now).microseconds,
+                                            rttUs: rttUs, latencyMs: latency)
+            {
+                continue
+            }
             packet.retransmittedAt = now
             packet.setRetransmissionBit()
+            if secondChancePending {
+                secondChanceCount += 1
+            }
             pktRetransTotal += 1
             outputPacket(packet: packet.data)
             return true
@@ -1044,6 +1177,11 @@ class SrtSender: @unchecked Sendable {
         let lastAcknowledgedPacketSequenceNumber = try reader.readUInt32()
         let before = packetsInFlight.count
         removeAckedPackets(lastAcknowledgedPacketSequenceNumber)
+        if secondChance, before > 0, before == packetsInFlight.count,
+           packetsInFlight.first?.retransmittedAt != nil
+        {
+            trySecondChance(evidence: .stalledAck, now: now)
+        }
         if bandwidthAware {
             ackRate.record(acknowledged: before - packetsInFlight.count, now: now)
         }
@@ -1101,6 +1239,12 @@ class SrtSender: @unchecked Sendable {
         if pacedReplay.isActive {
             pacedReplay.cancel()
         }
+        var repeatedLoss = false
+        defer {
+            if repeatedLoss {
+                trySecondChance(evidence: .repeatedLoss, now: now)
+            }
+        }
         while let sequenceNumber = try? reader.readUInt32() {
             if isSrtSnRange(sn: sequenceNumber) {
                 let firstSequenceNumber = sequenceNumber & 0x7FFF_FFFF
@@ -1113,6 +1257,9 @@ class SrtSender: @unchecked Sendable {
                     guard numberOfPacketsToRetransmit() < 1000 else {
                         return
                     }
+                    if secondChance, packetsInFlightBySequenceNumber[sequenceNumber]?.retransmittedAt != nil {
+                        repeatedLoss = true
+                    }
                     appendSequenceNumberToRetransmit(sequenceNumber)
                 }
             } else {
@@ -1121,16 +1268,20 @@ class SrtSender: @unchecked Sendable {
                 else {
                     return
                 }
+                if secondChance, packetsInFlightBySequenceNumber[sequenceNumber]?.retransmittedAt != nil {
+                    repeatedLoss = true
+                }
                 appendSequenceNumberToRetransmit(sequenceNumber)
             }
         }
         pktRecvNakTotal += 1
     }
 
-    private func appendSequenceNumberToRetransmit(_ sequenceNumber: UInt32) {
+    private func appendSequenceNumberToRetransmit(_ sequenceNumber: UInt32, extra: Bool = false) {
         guard let packet = packetsInFlightBySequenceNumber[sequenceNumber] else {
             return
         }
+        packet.secondChancePending = extra
         if packet.containsAudio {
             audioSequenceNumbersToRetransmit.append(sequenceNumber)
         } else {

@@ -54,11 +54,60 @@ def read_trace(path, seconds):
                     or (previous and sample.second <= previous[-1].second)):
                 raise ValueError(f"{path}:{line}: invalid sample or timestamp")
             previous.append(sample)
+    for key in list(profiles):
+        if not key.endswith(".wifi"):
+            continue
+        name = key[:-5]
+        if extended or not name or name.endswith(".wifi") or name not in profiles:
+            raise ValueError(f"{path}: {key} needs a matching cellular link and standard samples")
+        profiles[name] = Tether(profiles.pop(key), profiles[name])
     if len(profiles) not in (2, 3):
         raise ValueError("A trace needs two or three distinct links")
     if any(rows[-1].second >= seconds for rows in profiles.values()):
         raise ValueError(f"Trace exceeds {seconds} seconds. Increase --seconds to include recovery")
     return profiles
+
+
+class Tether(list):
+    def __init__(self, wifi, cellular):
+        super().__init__()
+        self.hops = wifi, cellular
+        a, b = wifi[0], cellular[0]
+        events = {s.second: s for s in wifi}
+        radio = {s.second: s for s in cellular}
+        for t in sorted(events.keys() | radio.keys()):
+            a, b = events.get(t, a), radio.get(t, b)
+            self.append(Sample(t, b.link, min(a.up_mbps, b.up_mbps), min(a.down_mbps, b.down_mbps),
+                               a.rtt_ms + b.rtt_ms, math.hypot(a.jitter_ms, b.jitter_ms),
+                               0, 0, 1, min(a.queue_kb, b.queue_kb)))
+
+
+class TetherDirection:
+    def __init__(self, samples, upstream, seed, log=None):
+        self.samples = samples
+        hops = samples.hops if upstream else reversed(samples.hops)
+        self.stages = [Direction(rows, upstream, f"{seed}/{rows[0].link}") for rows in hops]
+        self.handoff = 0
+        self.held = self.duplicate = False
+        self.log = log
+
+    def send(self, t, size):
+        arrival = t
+        queued = 0
+        for index, stage in enumerate(self.stages):
+            drop, delay, wait = stage.send(arrival, size)
+            if self.log:
+                self.log.writerow([round(arrival, 6), stage.samples[0].link, "up" if stage.upstream else "down",
+                                   size, round(1000 * wait, 3), drop])
+            queued += wait
+            if drop:
+                return drop, 0, queued
+            arrival += delay
+            if index == 0:
+                self.handoff = max(self.handoff, arrival)
+                queued += self.handoff - arrival
+                arrival = self.handoff
+        return None, arrival - t, queued
 
 
 class Direction:

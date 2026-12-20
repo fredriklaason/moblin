@@ -13,6 +13,9 @@ from radio import read_trace, roam
 class LabTests(unittest.TestCase):
     def test_recovery_experiments_require_compatible_modes(self):
         for flags, message in [
+            (["--second-chance", "--mode", "experimental"], "requires the Swift sender"),
+            (["--adaptive-health"], "requires link health tracking"),
+            (["--media-recovery"], "requires --recovery-keyframes"),
             (["--low-delay-retries"], "requires a mode with alternate retransmissions"),
             (["--early-failover"], "requires a mode with link health tracking"),
             (["--confirmed-retries"], "require registration refresh"),
