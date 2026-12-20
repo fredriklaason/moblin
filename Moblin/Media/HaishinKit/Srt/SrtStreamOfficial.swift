@@ -3,7 +3,7 @@ import Foundation
 import libsrt
 
 protocol SrtStreamOfficialDelegate: AnyObject {
-    func srtStreamOfficialError()
+    func srtStreamOfficialError(client: SrtlaClient)
 }
 
 private enum ReadyState: UInt8 {
@@ -20,6 +20,7 @@ private class SendHook {
 }
 
 class SrtStreamOfficial: @unchecked Sendable {
+    private weak var client: SrtlaClient?
     private let writer: MpegTsWriter
     private var sendHook = SendHook(closure: nil)
     private var options: [SrtSocketOption: String] = [:]
@@ -69,10 +70,11 @@ class SrtStreamOfficial: @unchecked Sendable {
         srt_cleanup()
     }
 
-    func open(_ uri: URL?, sendHook: @escaping (Data) -> Bool) throws {
+    func open(_ uri: URL?, client: SrtlaClient, sendHook: @escaping (Data) -> Bool) throws {
         guard let uri, uri.scheme == "srt", let host = uri.host, let port = uri.port else {
             return
         }
+        self.client = client
         self.sendHook = SendHook(closure: sendHook)
         socket = SRT_INVALID_SOCK
         var options = SrtSocketOption.from(uri: uri)
@@ -208,6 +210,16 @@ class SrtStreamOfficial: @unchecked Sendable {
 }
 
 extension SrtStreamOfficial: MpegTsWriterDelegate {
+    private func handleSendError() {
+        processorControlQueue.async { [client] in
+            guard let client, client === self.client else {
+                return
+            }
+            self.readyState = .initialized
+            self.srtStreamDelegate?.srtStreamOfficialError(client: client)
+        }
+    }
+
     func writer(_: MpegTsWriter, doOutput data: Data, containsAudio _: Bool) {
         if data.withUnsafeBytes({ pointer in
             guard let buffer = pointer.baseAddress?.assumingMemoryBound(to: CChar.self) else {
@@ -216,10 +228,7 @@ extension SrtStreamOfficial: MpegTsWriterDelegate {
             }
             return srt_sendmsg2(socket, buffer, Int32(data.count), nil)
         }) != data.count {
-            processorControlQueue.async {
-                self.readyState = .initialized
-                self.srtStreamDelegate?.srtStreamOfficialError()
-            }
+            handleSendError()
         }
     }
 
@@ -228,10 +237,7 @@ extension SrtStreamOfficial: MpegTsWriterDelegate {
             return
         }
         if srt_sendmsg2(socket, buffer, Int32(count), nil) != count {
-            processorControlQueue.async {
-                self.readyState = .initialized
-                self.srtStreamDelegate?.srtStreamOfficialError()
-            }
+            handleSendError()
         }
     }
 }

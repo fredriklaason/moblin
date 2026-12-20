@@ -2,15 +2,15 @@ import AVFoundation
 import Foundation
 
 protocol SrtStreamMoblinDelegate: AnyObject {
-    func srtStreamMoblinConnected()
-    func srtStreamMoblinDisconnected()
-    func srtStreamMoblinOutput(packet: Data)
+    func srtStreamMoblinConnected(client: SrtlaClient)
+    func srtStreamMoblinDisconnected(client: SrtlaClient)
 }
 
 class SrtStreamMoblin: @unchecked Sendable {
     private let writer: MpegTsWriter
     private let delegate: any SrtStreamMoblinDelegate
     private let processor: Processor
+    private weak var client: SrtlaClient?
     private var srtSender: SrtSender?
 
     init(processor: Processor, timecodesEnabled: Bool, delegate: any SrtStreamMoblinDelegate) {
@@ -20,7 +20,8 @@ class SrtStreamMoblin: @unchecked Sendable {
         writer.delegate = self
     }
 
-    func open(streamId: String?, latency: UInt16, experimental: Bool) {
+    func open(client: SrtlaClient, streamId: String?, latency: UInt16, experimental: Bool) {
+        self.client = client
         srtSender = SrtSender(streamId: streamId, latency: latency, experimental: experimental)
         srtSender?.delegate = self
         srtSender?.start()
@@ -73,22 +74,26 @@ extension SrtStreamMoblin: MpegTsWriterDelegate {
 
 extension SrtStreamMoblin: SrtSenderDelegate {
     func srtSenderConnected() {
-        processorPipelineQueue.async {
+        processorPipelineQueue.async { [client] in
             self.processor.startEncoding(self.writer)
             self.writer.startRunning()
-            self.delegate.srtStreamMoblinConnected()
+            if let client {
+                self.delegate.srtStreamMoblinConnected(client: client)
+            }
         }
     }
 
     func srtSenderDisconnected() {
-        processorPipelineQueue.async {
+        processorPipelineQueue.async { [client] in
             self.writer.stopRunning()
             self.processor.stopEncoding(self.writer)
-            self.delegate.srtStreamMoblinDisconnected()
+            if let client {
+                self.delegate.srtStreamMoblinDisconnected(client: client)
+            }
         }
     }
 
     func srtSenderOutput(packet: Data) {
-        delegate.srtStreamMoblinOutput(packet: packet)
+        client?.handleLocalPacket(packet: packet)
     }
 }

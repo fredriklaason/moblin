@@ -220,11 +220,11 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     private var handshakeStart = ContinuousClock.now
 
-    func srtlaReady(port _: UInt16) {
+    func srtlaReady(client _: SrtlaClient, port _: UInt16) {
         handshakeStart = .now
         sender.start()
     }
-    func srtlaReceivedPacket(packet: Data) {
+    func srtlaReceivedPacket(client _: SrtlaClient, packet: Data) {
         if recovery != nil, !ended, packet.count >= 20, !isSrtDataPacket(packet: packet),
            getSrtControlPacketType(packet: packet) == SrtPacketType.ack.rawValue
         {
@@ -277,6 +277,10 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         client.addMoblink(endpoint: endpoint, id: relayId, name: "Link \(port)")
     }
     func srtSenderDisconnected() { srtlaError(message: "SRT disconnected") }
+    func srtlaError(client _: SrtlaClient, message: String) {
+        srtlaError(message: message)
+    }
+
     func srtlaError(message: String) {
         logger.info(message)
         exit(2)

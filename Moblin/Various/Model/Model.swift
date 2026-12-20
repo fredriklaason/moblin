@@ -686,6 +686,7 @@ final class Model: NSObject, ObservableObject {
     let pngTuberStorage = PngTuberStorage()
     let browserStorage = BrowserStorage()
     let reconnectTimer = MainTimer()
+    let srtlaReconnector = SrtlaReconnector()
     let haptics = Haptics()
     var logId = 1
     private var serversSpeed: Int64 = 0

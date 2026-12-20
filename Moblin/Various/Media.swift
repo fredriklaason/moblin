@@ -4,8 +4,8 @@ import SwiftUI
 import VideoToolbox
 
 protocol MediaDelegate: AnyObject {
-    func mediaOnSrtConnected()
-    func mediaOnSrtDisconnected(_ reason: String)
+    @MainActor func mediaOnSrtConnected()
+    @MainActor func mediaOnSrtDisconnected(_ reason: String)
     func mediaOnRtmpConnected()
     func mediaOnRtmpDisconnected(_ reason: RtmpDisconnectReason)
     func mediaOnRtmpDestinationConnected(_ destination: String)
@@ -54,7 +54,11 @@ final class Media: NSObject, @unchecked Sendable {
     private var whipStream: WhipStream?
     private var mobcamStream: MobcamStream?
     private var previewStreamHandler: PreviewStreamHandler?
-    private var srtlaClient: SrtlaClient?
+    private let srtlaSession = ActiveSrtlaSession<SrtlaClient>()
+    private var srtlaClient: SrtlaClient? {
+        get { srtlaSession.client }
+        set { srtlaSession.client = newValue }
+    }
     private(set) var processor: Processor?
     private var srtTotalByteCount: Int64 = 0
     private var srtPreviousTotalByteCount: Int64 = 0
@@ -205,7 +209,8 @@ final class Media: NSObject, @unchecked Sendable {
         networkInterfaceNames: [SettingsNetworkInterfaceName],
         connectionPriorities: SettingsStreamSrtConnectionPriorities,
         dnsLookupStrategy: SettingsDnsLookupStrategy,
-        srtlaImplementation: SettingsStreamSrtlaImplementation
+        srtlaImplementation: SettingsStreamSrtlaImplementation,
+        recoverGroup: Bool = false
     ) {
         srtUrl = url
         srtInitStream(
@@ -220,7 +225,8 @@ final class Media: NSObject, @unchecked Sendable {
             packetPadding: packetPadding,
             networkInterfaceNames: networkInterfaceNames,
             connectionPriorities: connectionPriorities,
-            srtlaImplementation: srtlaImplementation
+            srtlaImplementation: srtlaImplementation,
+            recoverGroup: recoverGroup
         )
         srtlaClient!.start(uri: url, timeout: reconnectTime + 1, dnsLookupStrategy: dnsLookupStrategy)
         srtTransportBitrate = Int64(targetBitrate)
@@ -238,7 +244,8 @@ final class Media: NSObject, @unchecked Sendable {
         packetPadding: Bool,
         networkInterfaceNames: [SettingsNetworkInterfaceName],
         connectionPriorities: SettingsStreamSrtConnectionPriorities,
-        srtlaImplementation: SettingsStreamSrtlaImplementation
+        srtlaImplementation: SettingsStreamSrtlaImplementation,
+        recoverGroup: Bool
     ) {
         srtConnected = false
         self.latency = latency
@@ -257,7 +264,9 @@ final class Media: NSObject, @unchecked Sendable {
             networkInterfaceNames: networkInterfaceNames,
             connectionPriorities: connectionPriorities,
             srtImplementation: srtImplementation,
-            srtlaImplementation: srtlaImplementation
+            srtlaImplementation: srtlaImplementation,
+            recoverGroup: recoverGroup,
+            adaptiveRegistration: recoverGroup
         )
         srtSetAdaptiveBitrateAlgorithm(
             targetBitrate: targetBitrate,
@@ -1196,8 +1205,11 @@ extension Media: ProcessorDelegate {
 }
 
 extension Media: SrtlaDelegate {
-    func srtlaReady(port: UInt16) {
+    func srtlaReady(client: SrtlaClient, port: UInt16) {
         processorControlQueue.async { [self] in
+            guard client === srtlaClient else {
+                return
+            }
             if srtStreamOld != nil {
                 do {
                     try srtStreamOld?.open(makeLocalhostSrtUrl(
@@ -1206,42 +1218,45 @@ extension Media: SrtlaDelegate {
                         latency: latency,
                         overheadBandwidth: overheadBandwidth,
                         maximumBandwidthFollowInput: maximumBandwidthFollowInput
-                    )) { [weak self] data in
-                        guard let self else {
+                    ), client: client) { [weak client] data in
+                        guard let client else {
                             return false
                         }
-                        if let srtla = srtlaClient {
-                            srtlaClientQueue.async {
-                                srtla.handleLocalPacket(packet: data)
-                            }
+                        srtlaClientQueue.async {
+                            client.handleLocalPacket(packet: data)
                         }
                         return true
                     }
-                    DispatchQueue.main.async {
-                        self.srtConnected = true
-                        self.delegate.mediaOnSrtConnected()
-                    }
+                    reportSrtConnection(client: client)
                 } catch {
                     let error = "\(error)"
                     let message = String(localized: "SRT connect failed with: \(error)")
-                    DispatchQueue.main.async {
-                        self.delegate.mediaOnSrtDisconnected(message)
-                    }
+                    reportSrtDisconnection(client: client, message: message)
                 }
             } else {
-                srtStreamNew?.open(streamId: extractSrtStreamId(url: srtUrl),
+                srtStreamNew?.open(client: client, streamId: extractSrtStreamId(url: srtUrl),
                                    latency: UInt16(clamping: latency),
                                    experimental: experimental)
             }
         }
     }
 
-    func srtlaError(message: String) {
-        logger.info("stream: SRT error: \(message)")
-        delegate.mediaOnSrtDisconnected(String(localized: "SRT error: \(message)"))
+    private func reportSrtDisconnection(client: SrtlaClient, message: String) {
+        srtlaSession.deliver(from: client) {
+            self.srtConnected = false
+            self.delegate.mediaOnSrtDisconnected(message)
+        }
     }
 
-    func srtlaReceivedPacket(packet: Data) {
+    func srtlaError(client: SrtlaClient, message: String) {
+        logger.info("stream: SRT error: \(message)")
+        reportSrtDisconnection(client: client, message: String(localized: "SRT error: \(message)"))
+    }
+
+    func srtlaReceivedPacket(client: SrtlaClient, packet: Data) {
+        guard client === srtlaClient else {
+            return
+        }
         srtStreamNew?.inputPacket(packet: packet)
     }
 
@@ -1276,31 +1291,25 @@ extension Media: RistStreamDelegate {
 }
 
 extension Media: SrtStreamMoblinDelegate {
-    func srtStreamMoblinConnected() {
-        DispatchQueue.main.async {
+    func srtStreamMoblinConnected(client: SrtlaClient) {
+        reportSrtConnection(client: client)
+    }
+
+    private func reportSrtConnection(client: SrtlaClient) {
+        srtlaSession.deliver(from: client) {
             self.srtConnected = true
             self.delegate.mediaOnSrtConnected()
         }
     }
 
-    func srtStreamMoblinDisconnected() {
-        DispatchQueue.main.async {
-            self.srtConnected = false
-        }
-        srtlaError(message: String(localized: "SRT disconnected"))
-    }
-
-    func srtStreamMoblinOutput(packet: Data) {
-        srtlaClient?.handleLocalPacket(packet: packet)
+    func srtStreamMoblinDisconnected(client: SrtlaClient) {
+        srtlaError(client: client, message: String(localized: "SRT disconnected"))
     }
 }
 
 extension Media: SrtStreamOfficialDelegate {
-    func srtStreamOfficialError() {
-        DispatchQueue.main.async {
-            self.srtConnected = false
-        }
-        srtlaError(message: String(localized: "SRT disconnected"))
+    func srtStreamOfficialError(client: SrtlaClient) {
+        srtlaError(client: client, message: String(localized: "SRT disconnected"))
     }
 }
 

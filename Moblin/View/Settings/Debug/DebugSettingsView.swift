@@ -138,6 +138,7 @@ struct DebugSettingsView: View {
                 }
                 AudioMixerView(debug: debug)
                 Toggle(String("Enhanced Moblin SRT"), isOn: $debug.enhancedMoblinSrt)
+                Toggle(String("SRTLA reconnect supervisor"), isOn: $debug.srtlaReconnectSupervisor)
                 NavigationLink {
                     HttpProxySettingsView(
                         model: model,

@@ -126,6 +126,7 @@ extension Model {
         macrosEventOccurred(MacroEvent(event: .end))
         streamTotalBytes += UInt64(media.streamTotal())
         streaming = false
+        srtlaReconnector.stop()
         if stream.recording.autoStopRecording {
             stopRecording()
         }
@@ -197,6 +198,7 @@ extension Model {
     }
 
     func startNetStream() {
+        srtlaReconnector.start()
         streamState = .connecting
         latestLowBitrateTime = .now
         moblink.streamer?.stopTunnels()
@@ -245,7 +247,8 @@ extension Model {
             networkInterfaceNames: database.networkInterfaceNames,
             connectionPriorities: srt.connectionPriorities,
             dnsLookupStrategy: srt.dnsLookupStrategy,
-            srtlaImplementation: srt.srtlaImplementation
+            srtlaImplementation: srt.srtlaImplementation,
+            recoverGroup: isSrtlaReconnectSupervisorEnabled()
         )
         updateAdaptiveBitrateSrt(srt: srt)
     }
@@ -576,6 +579,7 @@ extension Model {
     }
 
     private func onConnected() {
+        srtlaReconnector.connected()
         makeYouAreLiveToast()
         streamStartTime = .now
         streamState = .connected
@@ -586,8 +590,14 @@ extension Model {
         guard streaming else {
             return
         }
+        if srtlaReconnector.isWaiting {
+            logger.info("stream: Already reconnecting, ignoring disconnect: \(reason)")
+            return
+        }
         logger.info("stream: Disconnected with reason: \(reason)")
-        var subTitle = String(localized: "Attempting again in 5 seconds.")
+        var subTitle = isSrtlaReconnectSupervisorEnabled()
+            ? String(localized: "Retrying later")
+            : String(localized: "Attempting again in 5 seconds.")
         if let cause {
             subTitle = "\(cause)\n\(subTitle)"
         }
@@ -599,10 +609,44 @@ extension Model {
         }
         streamState = .disconnected
         stopNetStream()
+        if startSrtlaReconnectSupervisor() {
+            return
+        }
         reconnectTimer.startSingleShot(timeout: 5) {
             logger.info("stream: Reconnecting")
             self.startNetStream()
         }
+    }
+
+    private func isSrtlaReconnectSupervisorEnabled() -> Bool {
+        database.debug.srtlaReconnectSupervisor && stream.getProtocol() == .srt && stream.isSrtla()
+    }
+
+    private func startSrtlaReconnectSupervisor() -> Bool {
+        guard isSrtlaReconnectSupervisorEnabled(),
+              let url = URL(string: stream.url),
+              let host = url.host,
+              let urlPort = url.port,
+              let port = UInt16(exactly: urlPort)
+        else {
+            return false
+        }
+        srtlaReconnector.onReconnect = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.streaming else {
+                    return
+                }
+                logger.info("stream: Reconnecting (SRTLA supervisor)")
+                self.startNetStream()
+            }
+        }
+        let excluded = srtlaExcludedProbePaths(stream.srt.connectionPriorities)
+        let prober = SrtlaPathProber(host: host, port: port, excluded: excluded)
+        let started = srtlaReconnector.disconnected(prober: prober)
+        if started {
+            logger.info("stream: SRTLA reconnect supervisor waiting (failures \(srtlaReconnector.failures))")
+        }
+        return started
     }
 
     private func onMobcamDisconnected(reason: String) {
@@ -947,16 +991,12 @@ extension Model {
 }
 
 extension Model: MediaDelegate {
-    nonisolated func mediaOnSrtConnected() {
-        DispatchQueue.main.async {
-            self.onConnected()
-        }
+    func mediaOnSrtConnected() {
+        onConnected()
     }
 
-    nonisolated func mediaOnSrtDisconnected(_ reason: String) {
-        DispatchQueue.main.async {
-            self.onDisconnected(reason: reason)
-        }
+    func mediaOnSrtDisconnected(_ reason: String) {
+        onDisconnected(reason: reason)
     }
 
     nonisolated func mediaOnRtmpConnected() {

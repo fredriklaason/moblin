@@ -35,6 +35,7 @@ class SettingsDebug: Codable, ObservableObject {
     @Published var cameraManSpeed: Double = 1.0
     @Published var cameraManAlwaysMove: Bool = false
     @Published var enhancedMoblinSrt: Bool = false
+    @Published var srtlaReconnectSupervisor: Bool = false
     @Published var videoBitrateChange: Bool = false
     var highQualityDownsamplingToBeRemoved: Bool = false
     var httpProxyToBeRemoved: Bool = false
@@ -79,6 +80,7 @@ class SettingsDebug: Codable, ObservableObject {
         case cameraManSpeed
         case cameraManAlwaysMove
         case enhancedMoblinSrt
+        case srtlaReconnectSupervisor
         case videoBitrateChangeEnabled
         case highQualityDownsampling
         case httpProxy3
@@ -118,6 +120,7 @@ class SettingsDebug: Codable, ObservableObject {
         try container.encode(.cameraManSpeed, cameraManSpeed)
         try container.encode(.cameraManAlwaysMove, cameraManAlwaysMove)
         try container.encode(.enhancedMoblinSrt, enhancedMoblinSrt)
+        try container.encode(.srtlaReconnectSupervisor, srtlaReconnectSupervisor)
         try container.encode(.videoBitrateChangeEnabled, videoBitrateChange)
         try container.encode(.highQualityDownsampling, highQualityDownsamplingToBeRemoved)
         try container.encode(.httpProxy3, httpProxyToBeRemoved)
@@ -171,6 +174,7 @@ class SettingsDebug: Codable, ObservableObject {
         cameraManSpeed = container.decode(.cameraManSpeed, Double.self, 1.0)
         cameraManAlwaysMove = container.decode(.cameraManAlwaysMove, Bool.self, false)
         enhancedMoblinSrt = container.decode(.enhancedMoblinSrt, Bool.self, false)
+        srtlaReconnectSupervisor = container.decode(.srtlaReconnectSupervisor, Bool.self, false)
         videoBitrateChange = container.decode(.videoBitrateChangeEnabled, Bool.self, false)
         highQualityDownsamplingToBeRemoved = container.decode(.highQualityDownsampling, Bool.self, false)
         httpProxyToBeRemoved = container.decode(.httpProxy3, Bool.self, false)

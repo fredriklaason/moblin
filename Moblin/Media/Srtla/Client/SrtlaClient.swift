@@ -6,9 +6,9 @@ import Foundation
 import Network
 
 protocol SrtlaDelegate: AnyObject {
-    func srtlaReady(port: UInt16)
-    func srtlaError(message: String)
-    func srtlaReceivedPacket(packet: Data)
+    func srtlaReady(client: SrtlaClient, port: UInt16)
+    func srtlaError(client: SrtlaClient, message: String)
+    func srtlaReceivedPacket(client: SrtlaClient, packet: Data)
     func moblinkStreamerDestinationAddress(address: String, port: UInt16)
     func moblinkStreamerRestartTunnel(relayId: UUID)
 }
@@ -575,7 +575,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
 
     private func startListenerMoblin() {
         state = .running
-        delegate?.srtlaReady(port: 0)
+        delegate?.srtlaReady(client: self, port: 0)
         cancelConnectTimer()
     }
 
@@ -602,7 +602,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
             return
         }
         state = .running
-        delegate?.srtlaReady(port: port)
+        delegate?.srtlaReady(client: self, port: port)
         cancelConnectTimer()
     }
 
@@ -619,7 +619,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
             return
         }
         stop()
-        delegate?.srtlaError(message: message)
+        delegate?.srtlaError(client: self, message: message)
         state = .idle
     }
 
@@ -808,7 +808,7 @@ extension SrtlaClient: RemoteConnectionDelegate {
     func remoteConnectionPacketHandler(packet: Data) {
         switch srtImplementation {
         case .moblin:
-            delegate?.srtlaReceivedPacket(packet: packet)
+            delegate?.srtlaReceivedPacket(client: self, packet: packet)
         case .official:
             localListener?.sendPacket(packet: packet)
         }
@@ -826,10 +826,8 @@ extension SrtlaClient: RemoteConnectionDelegate {
     }
 
     func remoteConnectionOnSrtNak(sn: UInt32) {
-        for connection in remoteConnections {
-            if connection.handleSrtNakSn(sn: sn) {
-                lostPaths?.recordLoss(sn: sn, path: ObjectIdentifier(connection))
-            }
+        for connection in remoteConnections where connection.handleSrtNakSn(sn: sn) {
+            lostPaths?.recordLoss(sn: sn, path: ObjectIdentifier(connection))
         }
     }
 
