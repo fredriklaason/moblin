@@ -711,6 +711,34 @@ change per run. These experiments are opt-in.
   then probes faster when feedback stays quiet. Its transport rate
   estimate uses sent bytes and can include retries. Compare delivered
   rate, clip time and verified A/V together.
+- Compare `--abr surge` with `--abr rebound` using the same keyframe
+  settings. After a severe rate cut, Surge watches for falling packet
+  age or a quiet queue. It avoids another cut while the backlog drains
+  and the target is already well below the measured send rate. After
+  two quiet samples it can take a larger step toward 85% of the earlier
+  rate. It waits for feedback before taking another step. A new cut
+  cancels the fast climb. Retries can inflate the send rate, so check
+  packet loss alongside the time spent on clips.
+- Compare `--hybrid-keyframes` with `--recovery-keyframes` under the same
+  controller. After a qualifying stall it requests a fresh picture
+  immediately if pending age plus one RTT leaves 100 ms of the playout
+  budget. Otherwise it waits for the backlog to drain. The deadline is
+  the smaller of one RTT and a third of the playout budget, clamped to
+  150–400 ms. Even at the deadline it requires another advancing ACK
+  less than 300 ms after the previous one. Requests are at least two
+  seconds apart. Check `keyframe_stats` against the requested, encoded
+  and verified frame numbers. The encoder can coalesce requests.
+- Compare `--rapid-registration --link-replay` with rapid registration
+  alone and with `--capacity-replay`. At re-registration the sender
+  samples the returning path's delivery rate, keepalive RTT, minimum
+  RTT and free window in packets. Only an SRTLA ACK received on that
+  path for a packet still in flight counts toward its rate. A gap over
+  three RTTs or one second, whichever is longer, invalidates the rate.
+  Missing feedback, a full window or excessive RTT inflation suppresses
+  replay. Free window space limits the initial burst. The pacing rate
+  also accounts for delivery and free slots per RTT. This is a snapshot
+  that limits extra traffic. The normal scheduler still picks the path
+  for each retransmission.
 
 The synthetic `latency-squeeze.csv` trace starts with Wi-Fi and two
 cellular paths. At 3.5 s Wi-Fi disappears and total uplink capacity falls
@@ -742,6 +770,42 @@ The `verified_live_frames` and `unverified_live_frames` counts apply
 the simulated live state to the corresponding source seconds from the
 first delivered frame. This assumes steady playout. Use
 `post_start_unverified_s` for damage across the full recording.
+
+### Comparing recovery with paired inputs
+
+Use a fresh output directory for each set. This example replays a recorded
+5G fade and an overlapping Wi-Fi and cellular failure on the same walking
+footage. Run from `tools/srtla`. The two seeds distinguish the traces.
+
+```sh
+./field.py --video greenwich
+out=$(mktemp -d)
+./fuzz.py --seconds 24 --links 3 --seed 587 --overlap --out "$out/overlap.csv"
+for abr in rebound surge; do
+    for seed in 121 587; do
+        trace=.build/field/cell-fade.csv
+        seconds=36
+        if [ "$seed" = 587 ]; then
+            trace="$out/overlap.csv"
+            seconds=24
+        fi
+        ./harness.py --video .build/field/greenwich.webm --trace "$trace" \
+            --seconds "$seconds" --seed "$seed" --reconnect --receiver belabox-patched \
+            --video-kbps 4500 --latency 1000 --abr "$abr" --rapid-registration \
+            --keyframe-seconds 2 --recovery-keyframes --out "$out/run-$abr-$seed"
+    done
+done
+./compare_recovery.py "$out"/run-* --out "$out/paired.csv"
+```
+
+The comparison checks the trace bytes, source hash, timing, receiver,
+address changes and setup faults per seed. Each policy must have exactly
+one run per seed. Include trials that failed the recovery check. Each CSV
+row pools one policy at one threshold pair, weighted by measured time.
+`verified_av_s` covers the full source timeline. `verified_live_pct` uses
+only the switcher's complete seconds. Check `measured_attempts` and
+`measured_s` against total attempts and source duration before interpreting
+a high percentage. Disconnected intervals can fall outside these bins.
 
 ## Long runs
 

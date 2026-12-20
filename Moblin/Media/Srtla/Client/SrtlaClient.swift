@@ -93,7 +93,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private let recoverGroup: Bool
     private let adaptiveRegistration: Bool
     private let rapidRegistration: Bool
-    var onRegistrationRefresh: (() -> Void)?
+    var onRegistrationRefresh: ((SrtlaLinkEstimate?) -> Void)?
+    private let estimateLinkCapacity: Bool
     private var groupExpiry = SrtlaGroupExpiry<ObjectIdentifier>()
     private var registrationRetry = SrtlaGroupCreationRetry(maximumAttempts: 1, initialDelay: 1)
     private var registrationTimer = SimpleTimer(queue: srtlaClientQueue)
@@ -141,8 +142,10 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         refreshRegistration: Bool = false,
         recoverGroup: Bool = false,
         adaptiveRegistration: Bool = false,
-        rapidRegistration: Bool = false
+        rapidRegistration: Bool = false,
+        estimateLinkCapacity: Bool = false
     ) {
+        self.estimateLinkCapacity = estimateLinkCapacity && !passThrough
         self.delegate = delegate
         self.refreshRegistration = refreshRegistration && !passThrough
         self.recoverGroup = recoverGroup && !passThrough
@@ -451,6 +454,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         connection.refreshRegistration = refreshRegistration
         connection.adaptiveRegistration = adaptiveRegistration
         connection.rapidRegistration = rapidRegistration
+        connection.estimateCapacity = estimateLinkCapacity
         connection.delegate = self
         connection.start(host: host, port: port)
     }
@@ -683,9 +687,9 @@ extension SrtlaClient: RemoteConnectionDelegate {
         state = .waitForRegistered
     }
 
-    func remoteConnectionOnRegistered() {
+    func remoteConnectionOnRegistered(connection: RemoteConnection) {
         if state == .running {
-            onRegistrationRefresh?()
+            onRegistrationRefresh?(connection.capacityEstimate(now: .now))
         }
         if recoverGroup {
             groupExpiry.confirm()

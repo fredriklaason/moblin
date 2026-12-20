@@ -89,7 +89,7 @@ func run() throws {
         "sent": expected, "received": delays.count, "identical": identical && delays.count == expected,
         "max_gap_ms": maxGap, "p95_ms": delays.isEmpty ? 0 : delays[delays.count * 95 / 100],
         "sender_retransmits": stats.pktRetransTotal, "naks": stats.pktRecvNakTotal,
-        "paced_replay_stats": stream.replayStats(),
+        "paced_replay_stats": stream.replayStats(), "keyframe_stats": stream.keyframeStats(),
         "repair_requests": stream.repairRequests(), "repair_suppressed": stream.repairSuppressed(),
         "sender_drops": stats.pktSndDropTotal, "relay_restarts": stream.restartCounts(ports: ports),
         "arrival_bytes_per_second": arrivalBytes,

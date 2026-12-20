@@ -11,6 +11,19 @@ from radio import read_trace, roam
 
 
 class LabTests(unittest.TestCase):
+    def test_recovery_experiments_require_compatible_modes(self):
+        for flags, message in [
+            (["--link-replay"], "require --rapid-registration"),
+            (["--hybrid-keyframes"], "require a live --abr"),
+            (["--link-replay", "--capacity-replay"], "not allowed"),
+            (["--hybrid-keyframes", "--settled-keyframes"], "not allowed"),
+        ]:
+            with self.subTest(flags=flags):
+                result = subprocess.run([sys.executable, Path(__file__).with_name("harness.py"), *flags, "--list"],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+
     def test_seeded_soak(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "soak.csv"

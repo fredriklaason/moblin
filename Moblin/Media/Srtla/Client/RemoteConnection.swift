@@ -29,7 +29,7 @@ protocol RemoteConnectionDelegate: AnyObject {
     func remoteConnectionOnRegNgp(connection: RemoteConnection)
     func remoteConnectionOnRegErr(connection: RemoteConnection)
     func remoteConnectionOnReg2(groupId: Data)
-    func remoteConnectionOnRegistered()
+    func remoteConnectionOnRegistered(connection: RemoteConnection)
     func remoteConnectionPacketHandler(packet: Data)
     func remoteConnectionOnSrtAck(number: UInt32, sn: UInt32) -> Bool
     func remoteConnectionOnSrtNak(sn: UInt32)
@@ -65,6 +65,49 @@ struct SrtlaLinkHealth {
 
     func isStalled(now: ContinuousClock.Instant, rtt: Int) -> Bool {
         losses >= 10 && lastConfirmation.duration(to: now) >= .milliseconds(max(100, 2 * rtt))
+    }
+}
+
+struct SrtlaLinkEstimate: Equatable {
+    var deliveredPps = 0.0
+    var rttUs: UInt32 = 0
+    var rttFloorUs: UInt32 = 0
+    var inFlight = 0
+    var window = 0
+}
+
+struct SrtlaLinkCapacity {
+    private var rate = SrtAckRate()
+    private var lastDelivery: ContinuousClock.Instant?
+    private var rttFloor = SrtRttFloor()
+    private var rttUs: UInt32 = 0
+
+    mutating func recordDelivery(now: ContinuousClock.Instant) {
+        if !isRecent(now: now) {
+            rate = SrtAckRate()
+        }
+        lastDelivery = now
+        rate.record(acknowledged: 1, now: now)
+    }
+
+    private func isRecent(now: ContinuousClock.Instant) -> Bool {
+        guard let lastDelivery else {
+            return false
+        }
+        return lastDelivery.duration(to: now) <= .microseconds(max(1_000_000, Int64(rttUs) * 3))
+    }
+
+    mutating func update(rttUs: UInt32, now: ContinuousClock.Instant) {
+        self.rttUs = rttUs
+        rttFloor.update(rttUs: rttUs, now: now)
+    }
+
+    func estimate(now: ContinuousClock.Instant, inFlight: Int, window: Int) -> SrtlaLinkEstimate {
+        SrtlaLinkEstimate(deliveredPps: isRecent(now: now) ? rate.packetsPerSecond : 0,
+                          rttUs: rttUs,
+                          rttFloorUs: rttFloor.valueUs,
+                          inFlight: inFlight,
+                          window: window)
     }
 }
 
@@ -188,6 +231,8 @@ class RemoteConnection: @unchecked Sendable {
     var refreshRegistration = false
     var adaptiveRegistration = false
     var rapidRegistration = false
+    var estimateCapacity = false
+    private var capacity = SrtlaLinkCapacity()
     private var registrationStatus = SrtlaRegistrationStatus()
     private var adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh()
     private var refreshTimer: SimpleTimer?
@@ -408,6 +453,13 @@ class RemoteConnection: @unchecked Sendable {
         windowSize = min(windowSize + 1, windowMaximum * windowMultiply)
     }
 
+    func capacityEstimate(now: ContinuousClock.Instant) -> SrtlaLinkEstimate? {
+        guard estimateCapacity else {
+            return nil
+        }
+        return capacity.estimate(now: now, inFlight: packetsInFlight.count, window: windowSize / windowMultiply)
+    }
+
     func logStatistics() {
         guard state == .registered else {
             return
@@ -458,6 +510,9 @@ class RemoteConnection: @unchecked Sendable {
             packetsInFlight.removeAll()
             totalDataSentByteCount = 0
             windowSize = windowDefault * windowMultiply
+            if estimateCapacity {
+                capacity = SrtlaLinkCapacity()
+            }
             if type == nil {
                 self.state = .registered
                 connectTimer.stop()
@@ -599,6 +654,9 @@ class RemoteConnection: @unchecked Sendable {
         health?.confirm(now: .now)
         let sendTime = packet.getInt64Be(offset: srtControlTypeSize)
         rtt = Int((getKeepAliveTime() - sendTime).clamped(to: 0 ... 10000))
+        if estimateCapacity {
+            capacity.update(rttUs: UInt32(rtt) * 1000, now: .now)
+        }
     }
 
     private func handleSrtlaAck(packet: Data) {
@@ -608,7 +666,11 @@ class RemoteConnection: @unchecked Sendable {
         registrationStatus.confirm()
         health?.confirm(now: .now)
         for offset in stride(from: 4, to: packet.count, by: 4) {
-            delegate?.remoteConnectionOnSrtlaAck(sn: packet.getUInt32Be(offset: offset))
+            let sn = packet.getUInt32Be(offset: offset)
+            if estimateCapacity, packetsInFlight.contains(sn) {
+                capacity.recordDelivery(now: .now)
+            }
+            delegate?.remoteConnectionOnSrtlaAck(sn: sn)
         }
     }
 
@@ -633,7 +695,7 @@ class RemoteConnection: @unchecked Sendable {
         logger.debug("srtla: \(typeString): Got reg 3 (connection registered)")
         registrationStatus.confirm()
         if state == .registered {
-            delegate?.remoteConnectionOnRegistered()
+            delegate?.remoteConnectionOnRegistered(connection: self)
             return
         }
         guard state == .waitForRegisterResponse else {
@@ -641,7 +703,7 @@ class RemoteConnection: @unchecked Sendable {
         }
         state = .registered
         health?.confirm(now: .now)
-        delegate?.remoteConnectionOnRegistered()
+        delegate?.remoteConnectionOnRegistered(connection: self)
         connectTimer.stop()
         if adaptiveRegistration {
             adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh(rapid: rapidRegistration)

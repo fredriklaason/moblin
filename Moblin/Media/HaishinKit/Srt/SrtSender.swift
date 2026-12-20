@@ -285,6 +285,24 @@ enum SrtReplayCapacity {
     }
 }
 
+enum SrtLinkReplayCapacity {
+    static func hasSpare(link: SrtlaLinkEstimate) -> Bool {
+        guard link.deliveredPps > 0, link.rttUs > 0, link.rttFloorUs > 0, link.inFlight < link.window else {
+            return false
+        }
+        let inflation = Int64(link.rttUs) - Int64(link.rttFloorUs)
+        return inflation < max(SrtReplayCapacity.minimumRttInflationUs, Int64(link.rttFloorUs) / 2)
+    }
+
+    static func ratePps(link: SrtlaLinkEstimate) -> Double {
+        guard link.rttUs > 0 else {
+            return 0
+        }
+        let headroomPps = Double(max(0, link.window - link.inFlight)) * 1_000_000 / Double(link.rttUs)
+        return min(link.deliveredPps, headroomPps)
+    }
+}
+
 struct SrtPacedReplay {
     static let rateShare = 0.25
     static let maximumBurst = 8.0
@@ -298,11 +316,14 @@ struct SrtPacedReplay {
         !pending.isEmpty
     }
 
-    mutating func start(candidates: [SrtReplayCandidate], now: ContinuousClock.Instant) {
+    mutating func start(candidates: [SrtReplayCandidate], now: ContinuousClock.Instant, link: SrtlaLinkEstimate? = nil) {
         cancel()
         pending = Deque(candidates.prefix(Self.maximumPlanned))
         stats.planned += pending.count
         credit = Self.maximumBurst
+        if let link {
+            credit = min(credit, Double(max(0, link.window - link.inFlight)))
+        }
         lastRelease = now
     }
 
@@ -501,6 +522,7 @@ class SrtSender: @unchecked Sendable {
     private let experimental: Bool
     private var registrationRepair = SrtRegistrationRepair()
     private var pacedReplay = SrtPacedReplay()
+    private var replayLink: SrtlaLinkEstimate?
     private let bandwidthAware: Bool
     private let capacityReplay: Bool
     private var replayRttFloor = SrtRttFloor()
@@ -635,20 +657,21 @@ class SrtSender: @unchecked Sendable {
         }
     }
 
-    func repairAfterRegistration(now: ContinuousClock.Instant) {
+    func repairAfterRegistration(now: ContinuousClock.Instant, link: SrtlaLinkEstimate? = nil) {
         guard state == .connected, !packetsInFlight.isEmpty,
               let ages = registrationRepair.window(now: now, lastFeedback: latestReceivedPacketTime,
                                                    rttUs: rttUs, latencyMs: latency)
         else {
             return
         }
-        if bandwidthAware {
+        if bandwidthAware || link != nil {
+            replayLink = link
             let candidates = packetsInFlight.lazy
                 .prefix { $0.createdAt.duration(to: now).microseconds >= ages.lowerBound }
                 .filter { $0.retransmittedAt == nil && ages.contains($0.createdAt.duration(to: now).microseconds) }
                 .prefix(SrtPacedReplay.maximumPlanned)
                 .map { SrtReplayCandidate(sequenceNumber: $0.sequenceNumber, createdAt: $0.createdAt) }
-            pacedReplay.start(candidates: Array(candidates), now: now)
+            pacedReplay.start(candidates: Array(candidates), now: now, link: link)
             releaseReplay(now: now)
             return
         }
@@ -668,13 +691,18 @@ class SrtSender: @unchecked Sendable {
     private func releaseReplay(now: ContinuousClock.Instant) {
         let offeredPps = observedPacketRate()
         let queuedAgeUs = packetsToSend.first?.createdAt.duration(to: now).microseconds
-        let spareCapacity = !capacityReplay || SrtReplayCapacity.hasSpare(offeredPps: offeredPps,
+        var spareCapacity = !capacityReplay || SrtReplayCapacity.hasSpare(offeredPps: offeredPps,
                                                                           ackedPps: ackRate.packetsPerSecond,
                                                                           queuedAgeUs: queuedAgeUs,
                                                                           rttUs: rttUs,
                                                                           rttFloorUs: replayRttFloor.valueUs)
+        var ratePps = bandwidthAware ? min(offeredPps, ackRate.packetsPerSecond) : offeredPps
+        if let replayLink {
+            spareCapacity = spareCapacity && SrtLinkReplayCapacity.hasSpare(link: replayLink)
+            ratePps = min(ratePps, SrtLinkReplayCapacity.ratePps(link: replayLink))
+        }
         let released = pacedReplay.release(now: now,
-                                           ratePps: min(offeredPps, ackRate.packetsPerSecond),
+                                           ratePps: ratePps,
                                            rttUs: rttUs,
                                            latencyMs: latency,
                                            retransmitsQueued: numberOfPacketsToRetransmit(),

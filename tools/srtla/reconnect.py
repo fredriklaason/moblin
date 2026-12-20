@@ -47,7 +47,7 @@ def recover(args, profiles, report, lines, transport):
         try:
             result = transport(args, "trace", profiles, None, folder)
             event.update(status="drained", sent=result["sent"], received=result["received"])
-            for key in ("paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
+            for key in ("keyframe_stats", "paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
                         "sender_drops", "max_gap_ms", "p95_ms"):
                 if key in result:
                     event[key] = result[key]
@@ -216,6 +216,9 @@ def finish(args, profiles, report, lines):
                 clips = switches["policies"][-1]["clips_s"]
                 lines.append(f"  - Simulated clips for {clips} of {seconds} complete seconds after first delivery "
                              "(cut below 800 kbps for 1 s, return at 2000 kbps for 3 s).")
+        if report.get("hybrid_keyframes") and (stats := event.get("keyframe_stats")):
+            lines.append(f"  - Hybrid keyframe requests included {stats['immediate']} immediate and "
+                         f"{stats['deferred']} deferred.")
         if replay := event.get("paced_replay_stats"):
             if replay["planned"]:
                 lines.append(f"  - Paced replay queued {replay['released']} of {replay['planned']} candidates. "

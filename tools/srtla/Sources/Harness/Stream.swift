@@ -4,6 +4,9 @@ import Network
 struct KeyframeRecovery {
     let latencyMs: Int64
     let settled: Bool
+    let hybrid: Bool
+    private(set) var immediateRequests = 0
+    private(set) var deferredRequests = 0
     private var lastProgress: ContinuousClock.Instant?
     private var lastRequest: ContinuousClock.Instant?
     private var previousAck: UInt32?
@@ -11,9 +14,10 @@ struct KeyframeRecovery {
     private var settledSince: ContinuousClock.Instant?
     private var peakPendingMs: Int64 = 0
 
-    init(latencyMs: Int64, settled: Bool = false) {
+    init(latencyMs: Int64, settled: Bool = false, hybrid: Bool = false) {
         self.latencyMs = latencyMs
         self.settled = settled
+        self.hybrid = hybrid
     }
 
     mutating func feedback(ack: UInt32, pendingMs: Int64, rttMs: Int64, now: ContinuousClock.Instant) -> Bool {
@@ -25,6 +29,10 @@ struct KeyframeRecovery {
         lastProgress = now
         let stallPendingMs = max(300, latencyMs * 3 / 5)
         let atRisk = stalled && pendingMs >= stallPendingMs && pendingMs >= rttMs + 150
+        if hybrid {
+            return hybridFeedback(atRisk: atRisk, stalled: stalled, stallPendingMs: stallPendingMs,
+                                  pendingMs: pendingMs, rttMs: rttMs, now: now)
+        }
         if !settled {
             guard atRisk, lastRequest.map({ $0.duration(to: now) >= .seconds(1) }) ?? true else {
                 return false
@@ -56,6 +64,39 @@ struct KeyframeRecovery {
         self.settledSince = nil
         return true
     }
+
+    private mutating func hybridFeedback(atRisk: Bool, stalled: Bool, stallPendingMs: Int64, pendingMs: Int64,
+                                         rttMs: Int64, now: ContinuousClock.Instant) -> Bool
+    {
+        let spaced = lastRequest.map { $0.duration(to: now) >= .seconds(2) } ?? true
+        let headroom = pendingMs + rttMs + 100 <= latencyMs
+        if atRisk, armedAt == nil {
+            guard spaced else {
+                return false
+            }
+            if headroom {
+                lastRequest = now
+                immediateRequests += 1
+                return true
+            }
+            armedAt = now
+            peakPendingMs = pendingMs
+            return false
+        }
+        guard let armedAt else {
+            return false
+        }
+        peakPendingMs = max(peakPendingMs, pendingMs)
+        let drained = pendingMs < stallPendingMs || pendingMs <= peakPendingMs / 2
+        let deadline = armedAt.duration(to: now) >= .milliseconds(max(150, min(rttMs, latencyMs / 3, 400)))
+        guard !stalled, spaced, drained && headroom || deadline else {
+            return false
+        }
+        lastRequest = now
+        self.armedAt = nil
+        deferredRequests += 1
+        return true
+    }
 }
 
 final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
@@ -84,11 +125,14 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         refreshRegistration: ProcessInfo.processInfo.environment["HARNESS_REFRESH"] == "1",
         recoverGroup: ProcessInfo.processInfo.environment["HARNESS_GROUP"] == "1",
         adaptiveRegistration: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_REG"] == "1",
-        rapidRegistration: ProcessInfo.processInfo.environment["HARNESS_RAPID_REG"] == "1"
+        rapidRegistration: ProcessInfo.processInfo.environment["HARNESS_RAPID_REG"] == "1",
+        estimateLinkCapacity: ProcessInfo.processInfo.environment["HARNESS_LINK_REPLAY"] == "1"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
-        if ProcessInfo.processInfo.environment["HARNESS_SETTLED_KEYFRAMES"] == "1" {
+        if ProcessInfo.processInfo.environment["HARNESS_HYBRID_KEYFRAMES"] == "1" {
+            recovery = KeyframeRecovery(latencyMs: Int64(latency), hybrid: true)
+        } else if ProcessInfo.processInfo.environment["HARNESS_SETTLED_KEYFRAMES"] == "1" {
             recovery = KeyframeRecovery(latencyMs: Int64(latency), settled: true)
         } else if ProcessInfo.processInfo.environment["HARNESS_RECOVERY_KEYFRAMES"] == "1" {
             recovery = KeyframeRecovery(latencyMs: Int64(latency))
@@ -110,7 +154,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     func run(ports: [UInt16]) {
         let timeout: Double = ProcessInfo.processInfo.environment["HARNESS_RECOVERY"] == "1" ? 6 : 5
         if ProcessInfo.processInfo.environment["HARNESS_RESUME_REPAIR"] == "1" {
-            client.onRegistrationRefresh = { [weak self] in self?.sender.repairAfterRegistration(now: .now) }
+            client.onRegistrationRefresh = { [weak self] link in
+                self?.sender.repairAfterRegistration(now: .now, link: link)
+            }
         }
         client.start(uri: "srtla://127.0.0.1:\(ports[0])", timeout: timeout, dnsLookupStrategy: .system)
         for port in ports {
@@ -240,6 +286,12 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func repairSuppressed() -> Int {
         srtlaClientQueue.sync { sender.repairSuppressed }
+    }
+
+    func keyframeStats() -> [String: Int] {
+        srtlaClientQueue.sync {
+            ["immediate": recovery?.immediateRequests ?? 0, "deferred": recovery?.deferredRequests ?? 0]
+        }
     }
 
     func pendingMs() -> Int64 {

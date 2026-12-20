@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from compare_recovery import compare
 from switcher import aggregate, match_runs, recovery_switches, second_bins, simulate
 
 
@@ -139,6 +140,54 @@ class MatchedRunsTests(unittest.TestCase):
         report.update(capacity_replay=True, settled_keyframes=True)
         config.write_text(json.dumps(report))
         self.assertEqual(match_runs([a, b])[str(b)], ("repair+capacity-replay+settled-idr", "rebound"))
+
+    def test_link_replay_and_hybrid_keyframes_are_distinct(self):
+        a = self.capture("a", "surge", 23)
+        b = self.capture("b", "surge", 23)
+        config = b / "report.json"
+        report = json.loads(config.read_text())
+        report.update(link_replay=True, hybrid_keyframes=True)
+        config.write_text(json.dumps(report))
+        self.assertEqual(match_runs([a, b])[str(b)], ("repair+link-replay+hybrid-idr", "surge"))
+
+    def recovery(self, name, seed, sizes, delay=5):
+        folder = self.capture(name, "surge", seed)
+        report = json.loads((folder / "report.json").read_text())
+        switcher = recovery_switches(sizes, len(sizes), 0, set(range(30 * len(sizes))))
+        report.update(attempts=[{"switcher": switcher}], retry_delay=delay,
+                      verified_s=len(sizes), recovered=True)
+        (folder / "recovery.json").write_text(json.dumps(report))
+        return folder
+
+    def test_recovery_compares_time_and_includes_failed_checks(self):
+        a = self.recovery("a", 19, [0] * 4)
+        b = self.recovery("b", 20, [300000] * 2)
+        path = b / "recovery.json"
+        report = json.loads(path.read_text())
+        report.update(recovered=False)
+        report["attempts"].insert(0, {"status": "disconnected"})
+        path.write_text(json.dumps(report))
+        rows = list(compare([a, b]))
+        self.assertEqual(len(rows), 5)
+        for row in rows:
+            self.assertEqual((row["runs"], row["recovered"]), (2, 1))
+            self.assertEqual((row["attempts"], row["measured_attempts"]), (3, 2))
+            self.assertEqual((row["measured_s"], row["clips_s"], row["verified_live_pct"]), (6, 3, 50))
+
+    def test_recovery_refuses_different_reconnect_delays(self):
+        a = self.recovery("a", 19, [0])
+        b = self.recovery("b", 19, [0], delay=2)
+        with self.assertRaisesRegex(ValueError, "Different source, route or settings"):
+            list(compare([a, b]))
+
+    def test_recovery_refuses_missing_switcher_coverage(self):
+        folder = self.recovery("a", 19, [0])
+        path = folder / "recovery.json"
+        report = json.loads(path.read_text())
+        report["attempts"][0]["switcher"]["seconds"] = 2
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "Inconsistent switcher coverage"):
+            list(compare([folder]))
 
     def test_refuses_unpaired_seeds(self):
         with self.assertRaisesRegex(ValueError, "same seeds"):

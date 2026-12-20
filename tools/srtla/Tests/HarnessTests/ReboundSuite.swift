@@ -8,8 +8,10 @@ private func sample(rtt: Double = 250, buffer: Int32 = 0, retransmitted: Int32 =
                   sendMbps: sendMbps, transportBps: transport)
 }
 
-private func controller(start: Int64 = 1_000_000, warmup: [ReboundSample] = []) -> ReboundController {
-    let controller = ReboundController(target: 4_500_000, latencyMs: 1000, start: start)
+private func controller(start: Int64 = 1_000_000, warmup: [ReboundSample] = [],
+                        surge: Bool = false) -> ReboundController
+{
+    let controller = ReboundController(target: 4_500_000, latencyMs: 1000, start: start, surge: surge)
     for item in warmup {
         controller.update(item)
     }
@@ -17,6 +19,23 @@ private func controller(start: Int64 = 1_000_000, warmup: [ReboundSample] = []) 
 }
 
 private let highRtt = (0 ..< 20).map { sample(rtt: [210, 285, 240, 300, 225][$0 % 5]) }
+
+private let collapse = [sample()] + (0 ..< 9).map { _ in sample(buffer: 900) }
+    + (0 ..< 2).map { _ in sample() }
+
+private func dropCollapse(buffer: Int32) -> [ReboundSample] {
+    [sample(sendMbps: 3), sample(dropped: 1, sendMbps: 3)]
+        + (0 ..< 2).map { _ in sample(buffer: buffer, dropped: 1, sendMbps: 3) }
+}
+
+struct SurgeCase: CustomTestStringConvertible {
+    let testDescription: String
+    let start: Int64
+    let warmup: [ReboundSample]
+    let next: ReboundSample
+    let expected: Int64
+    var surge = true
+}
 
 struct CongestionCase: CustomTestStringConvertible {
     let testDescription: String
@@ -99,5 +118,55 @@ struct ReboundSuite {
         let controller = controller(warmup: [sample(rtt: 250), sample(rtt: 520)]
             + (0 ..< 4).map { _ in sample(rtt: 250) })
         #expect(controller.update(sample(rtt: 250)) < 1_100_000)
+    }
+
+    @Test(arguments: [
+        SurgeCase(testDescription: "flat backlog", start: 1_000_000,
+                  warmup: [sample()] + (0 ..< 4).map { _ in sample(buffer: 900) },
+                  next: sample(buffer: 900), expected: 360_000),
+        SurgeCase(testDescription: "drops while draining", start: 1_000_000,
+                  warmup: [sample(), sample(buffer: 900), sample(buffer: 800, dropped: 1),
+                           sample(buffer: 700, dropped: 2), sample(buffer: 600, dropped: 3)],
+                  next: sample(buffer: 500, dropped: 4), expected: 360_000),
+        SurgeCase(testDescription: "draining above sender rate", start: 1_000_000,
+                  warmup: [sample(sendMbps: 0.5)] + [900, 800, 700, 600].map { sample(buffer: $0, sendMbps: 0.5) },
+                  next: sample(buffer: 500, sendMbps: 0.5), expected: 510_000),
+    ])
+    func surgeStillCutsUnderPressure(_ test: SurgeCase) {
+        let controller = controller(start: test.start, warmup: test.warmup, surge: true)
+        #expect(controller.update(test.next) == test.expected)
+    }
+
+    @Test
+    func surgeHoldsWhileBacklogDrainsBelowSenderRate() {
+        let controller = controller(warmup: [sample()] + [900, 800, 700, 600].map { sample(buffer: $0) }, surge: true)
+        #expect(controller.update(sample(buffer: 500)) == 600_000)
+    }
+
+    @Test(arguments: [
+        SurgeCase(testDescription: "rebound after collapse", start: 3_000_000, warmup: collapse,
+                  next: sample(), expected: 798_000, surge: false),
+        SurgeCase(testDescription: "drop without drained backlog", start: 3_000_000,
+                  warmup: dropCollapse(buffer: 120), next: sample(buffer: 120, dropped: 1, sendMbps: 3),
+                  expected: 2_160_000),
+    ])
+    func reboundGrowthWithoutSurge(_ test: SurgeCase) {
+        let controller = controller(start: test.start, warmup: test.warmup, surge: test.surge)
+        #expect(controller.update(test.next) == test.expected)
+    }
+
+    @Test(arguments: [
+        SurgeCase(testDescription: "drained collapse", start: 3_000_000, warmup: collapse,
+                  next: sample(), expected: 1_599_000),
+        SurgeCase(testDescription: "confirms before next step", start: 3_000_000, warmup: collapse + [sample()],
+                  next: sample(), expected: 1_599_000),
+        SurgeCase(testDescription: "drop with drained backlog", start: 3_000_000,
+                  warmup: dropCollapse(buffer: 0), next: sample(dropped: 1, sendMbps: 3), expected: 2_550_000),
+        SurgeCase(testDescription: "bounded by sender rate", start: 3_000_000,
+                  warmup: collapse + [sample(), sample()], next: sample(), expected: 2_000_000),
+    ])
+    func surgeRecoversAfterDrain(_ test: SurgeCase) {
+        let controller = controller(start: test.start, warmup: test.warmup, surge: true)
+        #expect(controller.update(test.next) == test.expected)
     }
 }

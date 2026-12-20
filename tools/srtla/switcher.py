@@ -121,17 +121,22 @@ def recovery_switches(sizes, seconds, first_frame, verified):
     return dict(seconds=seconds, cut_seconds=1, return_seconds=3, policies=results)
 
 
-def match_runs(runs):
+def match_runs(runs, recovery=False):
     groups = defaultdict(set)
     settings = {}
     reports = {}
     for folder in runs:
-        report = json.loads((folder / "report.json").read_text())
-        run, = report["results"]
-        route = (folder / (run["scenario"] + ".csv")).read_bytes()
+        if recovery:
+            report = json.loads((folder / "recovery.json").read_text())
+            route = (folder / "trace.csv").read_bytes()
+        else:
+            report = json.loads((folder / "report.json").read_text())
+            run, = report["results"]
+            route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
         for key, label in (("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),
+                           ("link_replay", "link-replay"), ("hybrid_keyframes", "hybrid-idr"),
                            ("capacity_replay", "capacity-replay"), ("settled_keyframes", "settled-idr"),
                            ("rapid_registration", "rapid-reg"), ("resume_repair", "resume-repair"),
                            ("adaptive_registration", "adaptive-reg"), ("retry_handshake", "retry-handshake"),
@@ -141,6 +146,9 @@ def match_runs(runs):
         policy = mode, report["abr"]
         common = tuple(report[k] for k in ("seconds", "latency_ms", "receiver", "video_kbps", "source_sha256"))
         signature = common, report.get("keyframe_seconds", 1), report.get("rebind"), hashlib.sha256(route).digest()
+        if recovery:
+            signature += tuple(report.get(k) for k in ("retry_delay", "smart_reconnect", "expire_group",
+                                                        "expire_link", "drop_setup", "receiver_library", "belabox_revision"))
         if settings.setdefault(seed, signature) != signature:
             raise ValueError(f"Different source, route or settings for seed {seed} in {folder}")
         if seed in groups[policy]:

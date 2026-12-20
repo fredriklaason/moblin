@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
-ABR_MODES = ("fight", "calibrated", "rebound", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
+ABR_MODES = ("fight", "calibrated", "rebound", "surge", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
 MODES = ("classic", "experimental", "failover", "retry", "repair", "guarded")
 
 
@@ -399,10 +399,12 @@ def transport(args, scenario, profiles, counts, folder):
         env = dict(os.environ, HARNESS_BELABOX=str(int(args.receiver.startswith("belabox"))))
         env["HARNESS_HANDSHAKE"] = str(int(args.retry_handshake))
         env["HARNESS_GROUP"] = str(int(args.recover_group))
-        env["HARNESS_RESUME_REPAIR"] = str(int(args.resume_repair or args.paced_replay or args.capacity_replay))
+        env["HARNESS_RESUME_REPAIR"] = str(int(args.resume_repair or args.paced_replay or args.capacity_replay or args.link_replay))
+        env["HARNESS_LINK_REPLAY"] = str(int(args.link_replay))
+        env["HARNESS_HYBRID_KEYFRAMES"] = str(int(args.hybrid_keyframes))
         env["HARNESS_CAPACITY_REPLAY"] = str(int(args.capacity_replay))
         env["HARNESS_SETTLED_KEYFRAMES"] = str(int(args.settled_keyframes))
-        env["HARNESS_PACED_REPLAY"] = str(int(args.paced_replay or args.capacity_replay))
+        env["HARNESS_PACED_REPLAY"] = str(int(args.paced_replay or args.capacity_replay or args.link_replay))
         env["HARNESS_RECOVERY_KEYFRAMES"] = str(int(args.recovery_keyframes or args.settled_keyframes))
         env["HARNESS_KEYFRAME_SECONDS"] = str(args.keyframe_seconds)
         env["HARNESS_RAPID_REG"] = str(int(args.rapid_registration))
@@ -530,9 +532,11 @@ def main():
     replay.add_argument("--resume-repair", action="store_true")
     replay.add_argument("--paced-replay", action="store_true")
     replay.add_argument("--capacity-replay", action="store_true")
+    replay.add_argument("--link-replay", action="store_true")
     keyframes = parser.add_mutually_exclusive_group()
     keyframes.add_argument("--recovery-keyframes", action="store_true")
     keyframes.add_argument("--settled-keyframes", action="store_true")
+    keyframes.add_argument("--hybrid-keyframes", action="store_true")
     parser.add_argument("--keyframe-seconds", type=int, choices=(1, 2), default=1)
     registration.add_argument("--rapid-registration", action="store_true")
     registration.add_argument("--adaptive-registration", action="store_true")
@@ -564,9 +568,9 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
-    if (args.resume_repair or args.paced_replay or args.capacity_replay) and not args.rapid_registration:
+    if (args.resume_repair or args.paced_replay or args.capacity_replay or args.link_replay) and not args.rapid_registration:
         parser.error("Replay options require --rapid-registration")
-    if (args.recovery_keyframes or args.settled_keyframes or args.keyframe_seconds != 1) and not args.abr:
+    if (args.recovery_keyframes or args.settled_keyframes or args.hybrid_keyframes or args.keyframe_seconds != 1) and not args.abr:
         parser.error("Keyframe options require a live --abr encoder")
     if args.recover_group and not (args.refresh_registration or args.rapid_registration):
         args.adaptive_registration = True
@@ -669,7 +673,8 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(paced_replay=args.paced_replay, capacity_replay=args.capacity_replay,
+    report = dict(link_replay=args.link_replay, hybrid_keyframes=args.hybrid_keyframes,
+                  paced_replay=args.paced_replay, capacity_replay=args.capacity_replay,
                   recovery_keyframes=args.recovery_keyframes, settled_keyframes=args.settled_keyframes,
                   keyframe_seconds=args.keyframe_seconds, resume_repair=args.resume_repair,
                   rapid_registration=args.rapid_registration,
@@ -746,7 +751,7 @@ def main():
             lines.append(f"  - {args.abr} requested {rate['min_kbps']}–{rate['max_kbps']} kbps, "
                          f"{rate['changes']} changes, {rate['ts_kbps']} kbps mean TS")
             lines.append(f"  - {rate['keyframe_requests']} recovery requests, {rate['keyframes']} encoded keyframes")
-        if (args.paced_replay or args.capacity_replay) and "paced_replay_stats" in result:
+        if (args.paced_replay or args.capacity_replay or args.link_replay) and "paced_replay_stats" in result:
             replay = result["paced_replay_stats"]
             lines.append(f"  - Paced replay queued {replay['released']} of {replay['planned']} candidates, "
                          f"{replay['withheld']} withheld for capacity")

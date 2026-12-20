@@ -54,6 +54,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
         } else if mode == "rebound" {
             rebound = ReboundController(target: target, latencyMs: self.latency)
+        } else if mode == "surge" {
+            rebound = ReboundController(target: target, latencyMs: self.latency, surge: true)
         } else if mode == "belabox" {
             algorithm = AdaptiveBitrateSrtBelabox(targetBitrate: target, delegate: self)
         } else if ["adaptive", "early", "recovery", "roam", "ladder", "survival"].contains(mode) {
@@ -94,7 +96,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     private func startController(client: SrtlaClient, stream: Stream) {
-        let interval = ["fight", "calibrated", "rebound"].contains(mode) ? 0.2 : 0.02
+        let interval = ["fight", "calibrated", "rebound", "surge"].contains(mode) ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
             self.updateController(client: client, stats: stream.stats(), interval: interval,
