@@ -42,7 +42,10 @@ struct SrtlaLinkHealth {
     private var losses = 0
     private var lastProbe: ContinuousClock.Instant?
 
-    init(now: ContinuousClock.Instant) {
+    private let earlyFailover: Bool
+
+    init(now: ContinuousClock.Instant, earlyFailover: Bool = false) {
+        self.earlyFailover = earlyFailover
         lastConfirmation = now
     }
 
@@ -64,7 +67,10 @@ struct SrtlaLinkHealth {
     }
 
     func isStalled(now: ContinuousClock.Instant, rtt: Int) -> Bool {
-        losses >= 10 && lastConfirmation.duration(to: now) >= .milliseconds(max(100, 2 * rtt))
+        if earlyFailover {
+            return losses >= 3 && lastConfirmation.duration(to: now) >= .milliseconds(max(100, rtt + 50))
+        }
+        return losses >= 10 && lastConfirmation.duration(to: now) >= .milliseconds(max(100, 2 * rtt))
     }
 }
 

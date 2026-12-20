@@ -5,20 +5,35 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-from switcher import match_runs
+from switcher import delivery_rates, match_runs
 
 
-def compare(runs):
+def receiver_stats(attempts):
+    rates = []
+    for attempt in attempts:
+        if "switcher" not in attempt:
+            continue
+        if "arrival_bytes_per_second" not in attempt:
+            return dict(mean_received_kbps=None, peak_received_kbps=None, zero_delivery_s=None)
+        rates.extend(delivery_rates(attempt["arrival_bytes_per_second"], attempt["switcher"]["seconds"]))
+    return dict(mean_received_kbps=round(sum(rates) / len(rates), 1),
+                peak_received_kbps=round(max(rates), 1), zero_delivery_s=rates.count(0))
+
+
+def compare(runs, grid=False):
     groups = defaultdict(list)
-    for folder, policy in match_runs(runs, recovery=True).items():
+    for folder, policy in match_runs(runs, recovery=True, grid=grid).items():
         report = json.loads((Path(folder) / "recovery.json").read_text())
         groups[policy].append(report)
-    for (mode, abr), reports in sorted(groups.items()):
+    for (mode, abr, *_settings), reports in sorted(groups.items()):
+        targets = {r["video_kbps"] for r in reports}
+        latencies = {r["latency_ms"] for r in reports}
         attempts = [a for report in reports for a in report["attempts"]]
         switches = [a["switcher"] for a in attempts if "switcher" in a]
         if not switches or any(s["seconds"] <= 0 or not s["policies"] for s in switches):
             raise ValueError(f"No measured switcher time for {mode} {abr}")
         seconds = sum(s["seconds"] for s in switches)
+        delivery = receiver_stats(attempts)
         by_threshold = defaultdict(list)
         for switch in switches:
             seen = set()
@@ -36,6 +51,8 @@ def compare(runs):
             if len(rows) != len(switches):
                 raise ValueError(f"Inconsistent switcher coverage for {mode} {abr}")
             yield dict(mode=mode, abr=abr, cutoff_kbps=cut, return_kbps=resume, cut_seconds=down, return_seconds=up,
+                       video_kbps=next(iter(targets)) if len(targets) == 1 else None,
+                       latency_ms=next(iter(latencies)) if len(latencies) == 1 else None, **delivery,
                        runs=len(reports), recovered=sum(r["recovered"] for r in reports),
                        source_s=sum(r["seconds"] for r in reports),
                        verified_av_s=round(sum(r["verified_s"] for r in reports), 3),
@@ -50,9 +67,11 @@ def main():
     parser = argparse.ArgumentParser(description="Pool matched SRTLA recovery trials by switcher setting")
     parser.add_argument("runs", type=Path, nargs="+")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--grid", action="store_true",
+                        help="Compare bitrate and latency settings as separate policies on matched seeds and traces")
     args = parser.parse_args()
     try:
-        rows = list(compare(args.runs))
+        rows = list(compare(args.runs, grid=args.grid))
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
     with args.out.open("w", newline="") as stream:

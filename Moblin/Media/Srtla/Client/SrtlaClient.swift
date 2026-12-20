@@ -85,6 +85,52 @@ struct SrtlaGroupCreationRetry {
     }
 }
 
+func srtlaRetryScore(score: Int, rtt: Int) -> Int {
+    guard score > 0, rtt > 0, rtt < 300 else {
+        return score
+    }
+    return score * 300 / max(50, rtt)
+}
+
+func srtlaPrefersConfirmedRetransmissions(option: Bool?, refreshesRegistration: Bool) -> Bool {
+    option ?? refreshesRegistration
+}
+
+func isSrtlaPathDeferred(stalled: Bool, awaitingRegistration: Bool, preferConfirmed: Bool) -> Bool {
+    stalled || (preferConfirmed && awaitingRegistration)
+}
+
+struct SrtlaRemoteCandidate {
+    let score: Int
+    let deferred: Bool
+}
+
+func selectSrtlaRemoteConnection<Link>(
+    links: [Link],
+    candidate: (Link) -> SrtlaRemoteCandidate
+) -> Link? {
+    var selected: Link?
+    var selectedScore = -1
+    var fallback: Link?
+    var fallbackScore = -1
+    for link in links {
+        let path = candidate(link)
+        guard path.score >= 0 else {
+            continue
+        }
+        if path.deferred {
+            if path.score > fallbackScore {
+                fallback = link
+                fallbackScore = path.score
+            }
+        } else if path.score > selectedScore {
+            selected = link
+            selectedScore = path.score
+        }
+    }
+    return selected ?? fallback
+}
+
 class SrtlaClient: NSObject, @unchecked Sendable {
     private var remoteConnections: [RemoteConnection] = []
     private var localListener: LocalListener?
@@ -94,11 +140,14 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private let adaptiveRegistration: Bool
     private let rapidRegistration: Bool
     var onRegistrationRefresh: ((SrtlaLinkEstimate?) -> Void)?
+    private let preferConfirmedRetransmissions: Bool?
     private let estimateLinkCapacity: Bool
     private var groupExpiry = SrtlaGroupExpiry<ObjectIdentifier>()
     private var registrationRetry = SrtlaGroupCreationRetry(maximumAttempts: 1, initialDelay: 1)
     private var registrationTimer = SimpleTimer(queue: srtlaClientQueue)
     private var probedConnections: [RemoteConnection] = []
+    private let lowDelayRetries: Bool
+    private let earlyFailover: Bool
     private let preferResponsiveLinks: Bool
     private let preferAlternateRetransmissions: Bool
     private var lostPaths: SrtlaLostPathCache?
@@ -143,8 +192,14 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         recoverGroup: Bool = false,
         adaptiveRegistration: Bool = false,
         rapidRegistration: Bool = false,
-        estimateLinkCapacity: Bool = false
+        estimateLinkCapacity: Bool = false,
+        preferConfirmedRetransmissions: Bool? = nil,
+        earlyFailover: Bool = false,
+        lowDelayRetries: Bool = false
     ) {
+        self.lowDelayRetries = lowDelayRetries
+        self.earlyFailover = earlyFailover
+        self.preferConfirmedRetransmissions = preferConfirmedRetransmissions
         self.estimateLinkCapacity = estimateLinkCapacity && !passThrough
         self.delegate = delegate
         self.refreshRegistration = refreshRegistration && !passThrough
@@ -340,7 +395,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         let connection = if lostPaths != nil, isSrtRetransmittedDataPacket(packet: packet) {
             selectRetransmissionConnection(sn: getSrtSequenceNumber(packet: packet))
         } else {
-            selectRemoteConnection(preferConfirmed: onRegistrationRefresh != nil && isSrtRetransmittedDataPacket(packet: packet))
+            selectRemoteConnection(preferConfirmed: prefersConfirmedRetransmissions() &&
+                isSrtRetransmittedDataPacket(packet: packet))
         }
         guard let connection else {
             return
@@ -449,7 +505,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
 
     private func startRemote(connection: RemoteConnection, host: NWEndpoint.Host, port: NWEndpoint.Port) {
         if preferResponsiveLinks, !passThrough {
-            connection.health = SrtlaLinkHealth(now: .now)
+            connection.health = SrtlaLinkHealth(now: .now, earlyFailover: earlyFailover)
         }
         connection.refreshRegistration = refreshRegistration
         connection.adaptiveRegistration = adaptiveRegistration
@@ -586,43 +642,44 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         onDisconnected(message: srtlaGroupExpiredMessage)
     }
 
+    private func prefersConfirmedRetransmissions() -> Bool {
+        srtlaPrefersConfirmedRetransmissions(option: preferConfirmedRetransmissions,
+                                             refreshesRegistration: onRegistrationRefresh != nil)
+    }
+
     private func selectRemoteConnection(preferConfirmed: Bool = false) -> RemoteConnection? {
-        var selectedConnection: RemoteConnection?
-        var selectedScore = -1
-        var fallback: RemoteConnection?
-        var fallbackScore = -1
-        for connection in remoteConnections {
+        selectSrtlaRemoteConnection(links: remoteConnections) { connection in
             let score = connection.score()
             guard score >= 0 else {
-                continue
+                return SrtlaRemoteCandidate(score: score, deferred: false)
             }
-            if (preferConfirmed && connection.awaitingRegistration) ||
-                connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
-            {
+            let deferred = isSrtlaPathDeferred(
+                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true,
+                awaitingRegistration: connection.awaitingRegistration,
+                preferConfirmed: preferConfirmed
+            )
+            if deferred {
                 connection.probeStalledLink()
-                if score > fallbackScore {
-                    fallback = connection
-                    fallbackScore = score
-                }
-            } else if score > selectedScore {
-                selectedConnection = connection
-                selectedScore = score
             }
+            return SrtlaRemoteCandidate(score: score, deferred: deferred)
         }
-        return selectedConnection ?? fallback
     }
 
     private func selectRetransmissionConnection(sn: UInt32) -> RemoteConnection? {
         let lostPath = lostPaths?.lostPath(sn: sn)
+        let preferConfirmed = prefersConfirmedRetransmissions()
         return selectSrtlaRetransmissionPath(links: remoteConnections) { connection in
             let score = connection.score()
-            let stalled = score >= 0 && (connection.health?.isStalled(now: .now, rtt: connection.rtt) == true ||
-                (onRegistrationRefresh != nil && connection.awaitingRegistration))
+            let stalled = score >= 0 && isSrtlaPathDeferred(
+                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true,
+                awaitingRegistration: connection.awaitingRegistration,
+                preferConfirmed: preferConfirmed
+            )
             if stalled {
                 connection.probeStalledLink()
             }
             return SrtlaRetransmissionCandidate(
-                score: score,
+                score: lowDelayRetries ? srtlaRetryScore(score: score, rtt: connection.rtt) : score,
                 stalled: stalled,
                 avoided: ObjectIdentifier(connection) == lostPath || connection.isInFlight(sn: sn)
             )

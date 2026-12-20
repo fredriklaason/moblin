@@ -126,7 +126,12 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         recoverGroup: ProcessInfo.processInfo.environment["HARNESS_GROUP"] == "1",
         adaptiveRegistration: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_REG"] == "1",
         rapidRegistration: ProcessInfo.processInfo.environment["HARNESS_RAPID_REG"] == "1",
-        estimateLinkCapacity: ProcessInfo.processInfo.environment["HARNESS_LINK_REPLAY"] == "1"
+        estimateLinkCapacity: ProcessInfo.processInfo.environment["HARNESS_LINK_REPLAY"] == "1",
+        preferConfirmedRetransmissions: ["on": true, "off": false][
+            ProcessInfo.processInfo.environment["HARNESS_CONFIRMED_RETRIES"] ?? "auto"
+        ],
+        earlyFailover: ProcessInfo.processInfo.environment["HARNESS_EARLY_FAILOVER"] == "1",
+        lowDelayRetries: ProcessInfo.processInfo.environment["HARNESS_LOW_DELAY_RETRIES"] == "1"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {

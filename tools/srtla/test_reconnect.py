@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from radio import Sample, read_trace
-from reconnect import Disconnect, blackouts, measure, media_interruptions, rebind_windows, recover, sustained, verified_timeline
+from reconnect import (Disconnect, blackouts, describe_unrepaired, measure, media_interruptions, rebind_windows,
+                       recover, sustained, unrepaired_packets, verified_timeline)
 
 
 class RecoveryTests(unittest.TestCase):
@@ -44,6 +45,49 @@ class RecoveryTests(unittest.TestCase):
         resumed = {i: i / 30 + 1 for i in range(110, 125)}
         event, = rebind_windows([dict(rebind=[dict(second=3, link="a")]), {}], [frames, resumed], 5)
         self.assertIsNone(event["av_s"])
+
+    def test_rebind_diagnosis_shows_run_cut_by_next_change(self):
+        changes = [dict(second=t, link="a") for t in (3, 4.4)]
+        frames = {i: i / 30 + 1 for i in range(110, 200)}
+        first, _ = rebind_windows([dict(rebind=changes)], [frames], 8)
+        self.assertIsNone(first["av_s"])
+        self.assertEqual(first["folder"], "attempt-1")
+        self.assertEqual(first["diagnosis"], dict(
+            window_s=1.4, window_frames=42, latest_start_frame=102, first_useful_s=frames[110], first_useful_frame=110,
+            unbounded_av_s=frames[110], best_run=dict(first_frame=110, last_frame=131, frames=22, first_s=frames[110]),
+            cause="window ended"))
+
+    def test_rebind_diagnosis_separates_broken_runs_from_no_frames(self):
+        frames = {i: i / 30 + 1 for i in [*range(95, 115), *range(120, 130)]}
+        broken, = rebind_windows([dict(folder="attempt-1", rebind=[dict(second=3, link="a")])], [frames], 5)
+        self.assertEqual(broken["diagnosis"]["cause"], "run broken")
+        self.assertEqual(broken["diagnosis"]["best_run"]["frames"], 20)
+        self.assertIsNone(broken["diagnosis"]["unbounded_av_s"])
+        empty, = rebind_windows([dict(folder="attempt-1", rebind=[dict(second=3, link="a")])], [{}], 5)
+        self.assertEqual(empty["diagnosis"]["cause"], "no verified frames")
+        self.assertIsNone(empty["diagnosis"]["first_useful_s"])
+
+    def test_unrepaired_packets_flag_retransmits_onto_changing_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "missing.csv").write_text("first,last\n1,3\n")
+            (folder / "packets.csv").write_text(
+                "second,link,event,first,last,drop\n"
+                "8.8,a,send,1,2,blackout\n9.17,b,retry,1,1,\n9.4,b,retry,2,2,\n"
+                "9.0,a,send,3,3,blackout\n2.0,a,send,4,4,blackout\n")
+            path = dict(link="b", opened_s=None, retired_s=9.3, recognized_s=0.2)
+            fresh = dict(link="b", opened_s=9.3, retired_s=None, recognized_s=9.7)
+            (folder / "rebind.json").write_text(json.dumps(dict(paths=[path, fresh])))
+            packets = unrepaired_packets(folder, 7, 10)
+        self.assertEqual([p["seq"] for p in packets], [1, 2, 3])
+        self.assertEqual(packets[0]["retries"],
+                         [dict(s=9.17, link="b", drop=None, unrecognized=False, before_change_s=0.13)])
+        self.assertEqual(packets[1]["retries"],
+                         [dict(s=9.4, link="b", drop=None, unrecognized=True, before_change_s=None)])
+        self.assertEqual(packets[2]["retries"], [])
+        self.assertEqual(describe_unrepaired(packets),
+                         "3 unrepaired packets first sent 8.8–9.0 s (a blackout 3). 1 never retransmitted, 2 last "
+                         "retransmitted onto a path that was unrecognized or changed address within 0.5 s.")
 
     def test_media_damage_excludes_startup_and_bridges_isolated_good_frames(self):
         frames = dict.fromkeys([*range(35, 40), 45, *range(60, 90)])

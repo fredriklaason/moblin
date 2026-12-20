@@ -150,14 +150,49 @@ class MatchedRunsTests(unittest.TestCase):
         config.write_text(json.dumps(report))
         self.assertEqual(match_runs([a, b])[str(b)], ("repair+link-replay+hybrid-idr", "surge"))
 
+    def test_matched_policies_keep_routing_independent_of_replay(self):
+        folders = []
+        for i, options in enumerate([{}, {"confirmed_retries": True}, {"early_failover": True},
+                                     {"low_delay_retries": True},
+                                     {"link_replay": True}, {"link_replay": True, "confirmed_retries": False}]):
+            folder = self.capture(str(i), "surge", 29)
+            config = folder / "report.json"
+            report = json.loads(config.read_text())
+            report.update(rapid_registration=True, **options)
+            config.write_text(json.dumps(report))
+            folders.append(folder)
+        self.assertEqual(len(set(match_runs(folders).values())), 6)
+
     def recovery(self, name, seed, sizes, delay=5):
         folder = self.capture(name, "surge", seed)
         report = json.loads((folder / "report.json").read_text())
         switcher = recovery_switches(sizes, len(sizes), 0, set(range(30 * len(sizes))))
-        report.update(attempts=[{"switcher": switcher}], retry_delay=delay,
+        report.update(attempts=[{"switcher": switcher, "arrival_bytes_per_second": sizes}], retry_delay=delay,
                       verified_s=len(sizes), recovered=True)
         (folder / "recovery.json").write_text(json.dumps(report))
         return folder
+
+    def test_grid_separates_rates_and_latency_but_checks_the_route(self):
+        folders = []
+        for i, (target, latency) in enumerate([(6000, 600), (6000, 1000), (10000, 1000)]):
+            folder = self.recovery(str(i), 29, [1000000, 0, 500000])
+            path = folder / "recovery.json"
+            report = json.loads(path.read_text())
+            report.update(video_kbps=target, latency_ms=latency)
+            path.write_text(json.dumps(report))
+            folders.append(folder)
+        with self.assertRaisesRegex(ValueError, "Different source"):
+            list(compare(folders))
+        rows = list(compare(folders, grid=True))
+        self.assertEqual(len(rows), 15)
+        self.assertEqual({(r["video_kbps"], r["latency_ms"]) for r in rows},
+                         {(6000, 600), (6000, 1000), (10000, 1000)})
+        for row in rows:
+            self.assertEqual((row["mean_received_kbps"], row["peak_received_kbps"], row["zero_delivery_s"]),
+                             (4000, 8000, 1))
+        (folders[0] / "trace.csv").write_text("different")
+        with self.assertRaisesRegex(ValueError, "Different source"):
+            list(compare(folders, grid=True))
 
     def test_recovery_compares_time_and_includes_failed_checks(self):
         a = self.recovery("a", 19, [0] * 4)

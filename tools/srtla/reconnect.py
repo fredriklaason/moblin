@@ -1,7 +1,9 @@
 import csv
 import json
+import math
 import subprocess
 import time
+from collections import Counter
 
 from switcher import recovery_switches
 
@@ -133,19 +135,22 @@ def measure(folder, epoch, event):
     return good
 
 
-def sustained(frames, up, until):
-    length = 0
-    last = -2
+def verified_runs(frames, up, until):
+    first = last = None
     for frame, arrival in sorted(frames.items()):
         if frame / 30 < up or frame / 30 >= until:
             continue
-        if frame != last + 1 or arrival - frames[last] > 0.2:
-            length = 0
-        length += 1
-        if length == 30:
-            return frames[frame - 29]
+        if last is None or frame != last + 1 or arrival - frames[last] > 0.2:
+            if last is not None:
+                yield first, last
+            first = frame
         last = frame
-    return None
+    if last is not None:
+        yield first, last
+
+
+def sustained(frames, up, until):
+    return next((frames[a] for a, b in verified_runs(frames, up, until) if b - a + 1 >= 30), None)
 
 
 def verified_timeline(sessions, seconds):
@@ -155,9 +160,26 @@ def verified_timeline(sessions, seconds):
     return dict(verified_s=round(len(ticks) / 30, 3), longest_unverified_s=round(longest / 30, 3))
 
 
+def rebind_diagnosis(sessions, start, end, seconds):
+    first = math.ceil(round(start * 30, 6))
+    stop = math.ceil(round(end * 30, 6))
+    found = [(b - a + 1, a, b, frames) for frames in sessions for a, b in verified_runs(frames, start, end)]
+    useful = min(((frames[f], f) for frames in sessions for f in frames if first <= f < stop), default=(None, None))
+    later = next((t for frames in sessions if (t := sustained(frames, start, seconds)) is not None), None)
+    result = dict(window_s=round(end - start, 3), window_frames=stop - first, latest_start_frame=stop - 30,
+                  first_useful_s=useful[0], first_useful_frame=useful[1], unbounded_av_s=later)
+    if not found:
+        return dict(result, best_run=None, cause="no verified frames")
+    length, a, b, frames = max(found, key=lambda run: (run[0], -run[1]))
+    result["best_run"] = dict(first_frame=a, last_frame=b, frames=length, first_s=frames[a])
+    if length >= 30:
+        return dict(result, cause=None)
+    return dict(result, cause="window ended" if b == stop - 1 else "run broken")
+
+
 def rebind_windows(attempts, sessions, seconds):
     groups = []
-    for attempt in attempts:
+    for number, attempt in enumerate(attempts, 1):
         for event in attempt.get("rebind", []):
             t = event["second"]
             if not groups or t - groups[-1]["last_s"] >= 1:
@@ -165,12 +187,63 @@ def rebind_windows(attempts, sessions, seconds):
             group = groups[-1]
             group["last_s"] = t
             group["links"].append(event["link"])
+            group["folder"] = attempt.get("folder", f"attempt-{number}")
     for i, group in enumerate(groups):
         start = group["last_s"]
         end = groups[i + 1]["start_s"] if i + 1 < len(groups) else seconds
         back = next((t for frames in sessions if (t := sustained(frames, start, end)) is not None), None)
-        group.update(av_s=back, delay_s=round(back - start, 3) if back is not None else None)
+        group.update(av_s=back, delay_s=round(back - start, 3) if back is not None else None,
+                     diagnosis=rebind_diagnosis(sessions, start, end, seconds))
     return groups
+
+
+def unrepaired_packets(folder, up, until):
+    if not (folder / "missing.csv").exists() or not (folder / "packets.csv").exists():
+        return None
+    missing = set()
+    with (folder / "missing.csv").open() as file:
+        for row in csv.DictReader(file):
+            missing.update(range(int(row["first"]), int(row["last"]) + 1))
+    if not missing:
+        return []
+    history = {}
+    with (folder / "packets.csv").open() as file:
+        for row in csv.DictReader(file):
+            if row["event"] not in ("send", "retry"):
+                continue
+            for seq in range(int(row["first"]), int(row["last"]) + 1):
+                if seq in missing:
+                    history.setdefault(seq, []).append((float(row["second"]), row["link"], row["event"], row["drop"]))
+    paths = []
+    if (folder / "rebind.json").exists():
+        paths = json.loads((folder / "rebind.json").read_text()).get("paths", [])
+    packets = []
+    for seq, events in sorted(history.items()):
+        sends = [e for e in events if e[2] == "send"]
+        if not sends or not up <= sends[0][0] < until:
+            continue
+        retries = []
+        for t, link, kind, drop in events:
+            if kind != "retry":
+                continue
+            path = next((p for p in paths if p["link"] == link and (p["opened_s"] or 0) <= t
+                         and (p["retired_s"] is None or t < p["retired_s"])), None)
+            retries.append(dict(
+                s=t, link=link, drop=drop or None,
+                unrecognized=bool(path and (path["recognized_s"] is None or t < path["recognized_s"])),
+                before_change_s=round(path["retired_s"] - t, 3) if path and path["retired_s"] is not None else None))
+        packets.append(dict(seq=seq, sent_s=sends[0][0], link=sends[0][1], drop=sends[0][3] or None, retries=retries))
+    return packets
+
+
+def describe_unrepaired(packets):
+    drops = Counter(f"{p['link']} {p['drop'] or 'forwarded'}" for p in packets)
+    last = [p["retries"][-1] for p in packets if p["retries"]]
+    near_change = sum(r["unrecognized"] or (r["before_change_s"] is not None and r["before_change_s"] <= 0.5) for r in last)
+    return (f"{len(packets)} unrepaired packets first sent {min(p['sent_s'] for p in packets)}–"
+            f"{max(p['sent_s'] for p in packets)} s ({', '.join(f'{k} {v}' for k, v in sorted(drops.items()))}). "
+            f"{len(packets) - len(last)} never retransmitted, {near_change} last retransmitted onto a path that was "
+            "unrecognized or changed address within 0.5 s.")
 
 
 def media_interruptions(sessions, first, seconds):
@@ -247,6 +320,23 @@ def finish(args, profiles, report, lines):
         delay = change["delay_s"]
         lines.append(f"- Address change through {change['last_s']} s. " +
                      (f"Fresh verified A/V after {delay} s." if delay is not None else "No verified return."))
+        if delay is not None:
+            continue
+        info = change["diagnosis"]
+        best = info["best_run"]
+        lines.append(f"  - {info['window_s']} s ({info['window_frames']} source frames) before the next change; "
+                     f"a run had to start by frame {info['latest_start_frame']}. " +
+                     (f"Best verified run was {best['frames']} of 30 frames from frame {best['first_frame']}, "
+                      f"arriving {best['first_s']} s ({info['cause']})." if best else "No verified frames.") +
+                     (f" Verified A/V without the window limit at {info['unbounded_av_s']} s."
+                      if info["unbounded_av_s"] is not None else ""))
+        end = change["last_s"] + info["window_s"]
+        packets = unrepaired_packets(args.out / change["folder"], change["start_s"] - 2, end)
+        if packets is not None:
+            change["packet_window_start_s"] = max(0, change["start_s"] - 2)
+            change["unrepaired_packets"] = packets
+            if packets:
+                lines.append(f"  - {describe_unrepaired(packets)}")
     windows = blackouts(profiles)
     events = []
     for i, (down, up) in enumerate(windows):

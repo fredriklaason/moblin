@@ -107,8 +107,12 @@ def simulate(bins, cutoff, cut_seconds, return_seconds, margin):
                 returns=sum(e[1] == "live" for e in events), short_returns=short_returns), events
 
 
+def delivery_rates(sizes, seconds):
+    return [(sizes[i] if i < len(sizes) else 0) * 8 / 1000 for i in range(seconds)]
+
+
 def recovery_switches(sizes, seconds, first_frame, verified):
-    rates = [(sizes[i] if i < len(sizes) else 0) * 8 / 1000 for i in range(seconds)]
+    rates = delivery_rates(sizes, seconds)
     good = [sum(frame in verified for frame in range(start, start + 30))
             for start in range(first_frame, first_frame + seconds * 30, 30)]
     results = []
@@ -121,7 +125,7 @@ def recovery_switches(sizes, seconds, first_frame, verified):
     return dict(seconds=seconds, cut_seconds=1, return_seconds=3, policies=results)
 
 
-def match_runs(runs, recovery=False):
+def match_runs(runs, recovery=False, grid=False):
     groups = defaultdict(set)
     settings = {}
     reports = {}
@@ -143,8 +147,19 @@ def match_runs(runs, recovery=False):
                            ("recover_group", "recover-group")):
             if report.get(key):
                 mode += "+" + label
+        if report.get("confirmed_retries") is not None:
+            mode += "+confirmed-retries" if report["confirmed_retries"] else "+unrestricted-retries"
+        if report.get("low_delay_retries"):
+            mode += "+low-delay-retries"
+        if report.get("early_failover"):
+            mode += "+early-failover"
         policy = mode, report["abr"]
-        common = tuple(report[k] for k in ("seconds", "latency_ms", "receiver", "video_kbps", "source_sha256"))
+        common = report["seconds"], report["receiver"], report["source_sha256"]
+        settings_pair = report["video_kbps"], report["latency_ms"]
+        if grid:
+            policy += settings_pair
+        else:
+            common += settings_pair
         signature = common, report.get("keyframe_seconds", 1), report.get("rebind"), hashlib.sha256(route).digest()
         if recovery:
             signature += tuple(report.get(k) for k in ("retry_delay", "smart_reconnect", "expire_group",

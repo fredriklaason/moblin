@@ -807,6 +807,85 @@ only the switcher's complete seconds. Check `measured_attempts` and
 `measured_s` against total attempts and source duration before interpreting
 a high percentage. Disconnected intervals can fall outside these bins.
 
+### Testing weak returns and complete outages
+
+Run from `tools/srtla`. These synthetic routes use the same timeline on
+every run. The seed varies the packet-level losses and jitter.
+
+| Trace | Length | Failure |
+| --- | ---: | --- |
+| [partial-cell](routes/partial-cell.csv) | 20 s | Wi-Fi and 5G. Cellular drops at 5.6 s, returns at 1.2 Mbps, improves to 4.5 Mbps for 1.4 s, then falters and drops again at 12.1 s. |
+| [partial-bond](routes/partial-bond.csv) | 20 s | Same cellular events plus congestion on Wi-Fi and the second 5G path. Combined capacity falls to 5.4 Mbps. |
+| [zero-to-ten](routes/zero-to-ten.csv) | 24 s | Wi-Fi and two cellular paths fall from 10 Mbps through 8, 6, 4, 2, 0.8 and 0.25 Mbps. All paths go down from 10 to 11.5 s. The first path returns at 0.4 Mbps. Combined capacity reaches 10 Mbps again at 17.5 s. |
+
+A zero in the upstream column drops packets. Keep the encoder running
+through the outage. Video targets exclude the audio, transport headers
+and retries, so even a steady 10 Mbps uplink can be too small for a
+10 Mbps video target.
+
+```sh
+./field.py --video kabukicho
+out=$(mktemp -d)
+for rate in 500 800 1200 2000 4000 6000 8000 10000; do
+    for latency in 600 1000 2000; do
+        ./harness.py --trace routes/zero-to-ten.csv --seconds 24 --seed 777 \
+            --video .build/field/kabukicho.webm --video-kbps "$rate" --latency "$latency" \
+            --reconnect --receiver belabox-patched --mode retry --abr surge \
+            --rapid-registration --keyframe-seconds 2 --recovery-keyframes \
+            --out "$out/run-$rate-$latency"
+    done
+done
+./compare_recovery.py "$out"/run-* --grid --out "$out/grid.csv"
+```
+
+With `--grid`, the target and playout latency are part of the policy.
+Each setting must cover the same seeds, sources and traces. Without
+`--grid`, mismatched targets or playout latencies for the same seed
+fail the comparison. The receiver mean, peak and zero-delivery counts
+use the switcher's complete one-second windows, including time on clips.
+The peak is a one-second MPEG-TS arrival rate. Buffered packets can arrive
+together. Inspect `attempt-1/bitrate.csv` for the actual encoder requests.
+Use `--abr fixed` to hold the encoder target constant.
+
+### Separating retransmission routing from replay
+
+Keep the same seed, mode, rapid registration, playout budget and keyframe
+options for each row. Use `--packets` to keep per-sequence evidence.
+
+| Extra flags | Prefer confirmed paths for retransmissions | Speculative replay |
+| --- | --- | --- |
+| `--no-confirmed-retries` | No | Off |
+| `--confirmed-retries` | Yes | Off |
+| `--no-confirmed-retries --link-replay` | No | Per-link |
+| `--confirmed-retries --link-replay` | Yes | Per-link |
+
+Omitting both confirmation flags preserves the previous behavior. Enabling
+registration repair or replay then enables the preference as well. A path
+awaiting a registration reply remains a fallback when better paths are
+unavailable. The preference applies to retransmissions only. Check
+`paced_replay_stats` before crediting any improvement to extra packets.
+
+Two further options can be tested independently with `--mode retry`.
+
+- `--early-failover` sets a path aside after at least three reported
+  losses and silence lasting at least one RTT plus 50 ms, with a 100 ms
+  minimum. The default is ten losses and two RTTs with the same minimum.
+  Receiving a keepalive or SRTLA acknowledgement clears the loss count.
+- `--low-delay-retries` weights the retransmission path score by up to
+  six times for RTTs below 300 ms. Unknown RTT gets no boost. This can
+  concentrate traffic on an already busy low-latency path.
+
+For the mixed handoff, inspect `rebind_recoveries[].diagnosis`. The
+window from 9.3 to 10.7 s covers source frames 279–320. A full second
+of verified media must start by frame 291, with no arrival gap over
+200 ms. The report gives the best continuous run and the first stable
+return if the next address change were ignored. The strict check still
+uses the original window. With packet logging, a failed window also
+lists missing packets first sent from two seconds before the change group
+through the end of the window. A retry sent before path recognition or
+within 500 ms of path retirement is a timing clue. The logs cannot prove
+where an individual forwarded packet was lost.
+
 ## Long runs
 
 ```sh
