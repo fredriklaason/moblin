@@ -1,0 +1,93 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from switcher import aggregate, match_runs, second_bins, simulate
+
+
+class SwitchTests(unittest.TestCase):
+    def test_delivery_is_counted_in_decimal_kbps_and_silence_is_zero(self):
+        scores = [dict(transport_ssim_y="1", viewer_ssim_y="0.75")] * 90
+        slots = set(range(60))
+        bins = second_bins([100000, 250000], scores, slots, slots)
+        self.assertEqual(bins, [(800, 30, 0.75), (2000, 30, 0.75), (0, 0, 0.75)])
+
+    def test_receiver_tail_does_not_extend_live_time(self):
+        scores = [dict(transport_ssim_y="1", viewer_ssim_y="0.75")] * 30
+        slots = set(range(30))
+        bins = second_bins([100000, 4000], scores, slots, slots)
+        self.assertEqual(bins, [(800, 30, 0.75)])
+
+    def test_completed_second_drives_next_state(self):
+        bins = [(800, 30, 0.9), (799, 12, 0.5), (500, 0, 0), (800, 30, 0.8), (900, 30, 1)]
+        stats, events = simulate(bins, 800, 1, 1, 0)
+        self.assertEqual(events, [(2, "clips", 799), (4, "live", 800)])
+        self.assertEqual(stats["live_s"], 3)
+        self.assertEqual(stats["clips_s"], 2)
+        self.assertEqual(stats["active_live_s"], 2.4)
+        self.assertEqual(stats["impaired_live_s"], 0.6)
+        self.assertEqual(stats["live_ssim"], 0.8)
+
+    def test_requires_consecutive_recovery_and_margin(self):
+        bins = [(kbps, 30, 1) for kbps in [500, 1200, 1099, 1100, 1100, 1100, 1100]]
+        stats, events = simulate(bins, 1000, 1, 3, 100)
+        self.assertEqual(events, [(1, "clips", 500), (6, "live", 1100)])
+        self.assertEqual(stats["clips_s"], 5)
+
+    def test_dip_shorter_than_cut_delay_is_ignored(self):
+        bins = [(kbps, 30, 1) for kbps in [1100, 900, 1300, 900, 900, 1000]]
+        _, events = simulate(bins, 1000, 2, 1, 0)
+        self.assertEqual(events, [(5, "clips", 900)])
+
+    def test_counts_only_completed_short_returns(self):
+        bins = [(kbps, 30, 1) for kbps in [0, 1000, 0, 1000, 0]]
+        stats, _ = simulate(bins, 1000, 1, 1, 0)
+        self.assertEqual(stats["short_returns"], 1)
+        self.assertEqual(stats["returns"], 2)
+        self.assertEqual(stats["cuts"], 2)
+
+    def test_high_bitrate_does_not_prove_live_picture_is_usable(self):
+        stats, _ = simulate([(4500, 0, 0.5)] * 4, 2000, 1, 3, 0)
+        self.assertEqual(stats["live_s"], 4)
+        self.assertEqual(stats["active_live_s"], 0)
+        self.assertEqual(stats["impaired_live_s"], 4)
+
+
+class MatchedRunsTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def capture(self, name, policy, seed, route="route"):
+        folder = self.root / name
+        folder.mkdir()
+        report = dict(abr=policy, mode="repair", seed=seed, seconds=60, video_kbps=4500, latency_ms=1000,
+                      source_sha256="video", receiver="patched", results=[dict(scenario="trace")])
+        (folder / "report.json").write_text(json.dumps(report))
+        (folder / "trace.csv").write_text(route)
+        return folder
+
+    def test_refuses_unpaired_seeds(self):
+        with self.assertRaisesRegex(ValueError, "same seeds"):
+            match_runs([self.capture("a", "fight", 7), self.capture("b", "recovery", 19)])
+
+    def test_refuses_different_routes_for_same_seed(self):
+        with self.assertRaisesRegex(ValueError, "Different source, route or settings"):
+            match_runs([self.capture("a", "fight", 7), self.capture("b", "recovery", 7, "other")])
+
+    def test_refuses_repeated_policy(self):
+        with self.assertRaisesRegex(ValueError, "Repeated policy"):
+            match_runs([self.capture("a", "fight", 7), self.capture("b", "fight", 7)])
+
+    def test_pools_live_quality_by_time(self):
+        folders = [self.capture("a", "fight", 7), self.capture("b", "fight", 19)]
+        rows = []
+        for folder, rate, quality in zip(folders, [0, 1000], [0.2, 1]):
+            result, _ = simulate([(rate, 30, quality)] * 3, 800, 1, 1, 0)
+            rows.append(dict(run=str(folder), basis="arrival", **result))
+        total, = aggregate(rows, match_runs(folders))
+        self.assertEqual(total["seconds"], 6)
+        self.assertEqual(total["active_live_pct"], 66.67)
+        self.assertEqual(total["live_ssim"], 0.8)

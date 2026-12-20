@@ -21,8 +21,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         delegate: self, passThrough: false, mpegtsPacketsPerPacket: 7, packetPadding: false,
         networkInterfaceNames: [], connectionPriorities: .init(), srtImplementation: .moblin,
         srtlaImplementation: implementation,
-        preferResponsiveLinks: mode == "failover" || mode == "retry" || mode == "repair",
-        preferAlternateRetransmissions: mode == "retry" || mode == "repair"
+        preferResponsiveLinks: ["failover", "retry", "repair", "guarded"].contains(mode),
+        preferAlternateRetransmissions: ["retry", "repair", "guarded"].contains(mode)
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
@@ -31,7 +31,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         times = workload.times
         self.mode = mode
         implementation = mode == "experimental" ? .experimental : .classic
-        sender = SrtSender(streamId: nil, latency: latency, experimental: false, repairStalls: mode == "repair")
+        sender = SrtSender(streamId: nil, latency: latency, experimental: false,
+                           repairStalls: ["repair", "guarded"].contains(mode),
+                           congestionAwareRepair: mode == "guarded")
         sender.delegate = self
     }
 
@@ -134,6 +136,10 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func repairRequests() -> Int {
         srtlaClientQueue.sync { sender.repairRequests }
+    }
+
+    func repairSuppressed() -> Int {
+        srtlaClientQueue.sync { sender.repairSuppressed }
     }
 
     func pendingMs() -> Int64 {

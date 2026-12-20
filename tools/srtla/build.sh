@@ -13,5 +13,5 @@ for source in "$root"/Moblin/Media/AdaptiveBitrate/{AdaptiveBitrate,AdaptiveBitr
 done
 swift build -c release
 if [[ ${1:-} == live ]]; then
-    clang -O2 native/encode.c $(pkg-config --cflags --libs libavformat libavcodec libavutil x264) -o .build/encode
+    clang -O2 native/encode.c $(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale x264) -o .build/encode
 fi

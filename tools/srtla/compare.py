@@ -14,6 +14,8 @@ def main():
     parser = argparse.ArgumentParser(description="Compare bitrate policies on one route")
     parser.add_argument("--mode", choices=MODES, default="classic")
     parser.add_argument("--adaptive", action="store_true", help="Include the experimental delay controller")
+    parser.add_argument("--survival", action="store_true", help="Include adaptive, early, ladder and survival")
+    parser.add_argument("--recovery", action="store_true", help="Include adaptive, recovery and roam")
     parser.add_argument("--out", type=Path, default=HERE / "report" / "compare")
     parser.add_argument("--only", choices=ROUTES, default="crowd")
     parser.add_argument("--trace", type=Path)
@@ -31,15 +33,21 @@ def main():
     source = None
     results = []
     policies = ["fixed", "fight", "belabox"]
-    if args.adaptive:
+    if args.adaptive or args.survival or args.recovery:
         policies.append("adaptive")
+    if args.survival:
+        policies.extend(["early", "ladder", "survival"])
+    if args.recovery:
+        policies.extend(["recovery", "roam"])
     for mode in policies:
         folder = args.out / mode
         command = [sys.executable, HERE / "harness.py", "--abr", mode, "--mode", args.mode, "--out", folder,
                    "--receiver", args.receiver, "--video-kbps", str(args.video_kbps),
                    "--latency", str(args.latency), "--seconds", str(args.seconds), "--seed", str(args.seed)]
         command.extend(["--trace", route] if args.trace else ["--only", args.only])
-        if args.video:
+        if mode != "fixed":
+            command.extend(["--reference", args.out / "fixed/reference.mkv"])
+        elif args.video:
             command.extend(["--video", args.video])
         subprocess.run(command, check=True)
         report = json.loads((folder / "report.json").read_text())
@@ -55,6 +63,8 @@ def main():
                             encoder_ssim=q["encode"]["ssim_y"], transport_ssim=q["wire"]["ssim_y"],
                             viewer_ssim=q["viewer"]["ssim_y"], usable_pct=q["usable_pct"],
                             audio_gap_ms=result["playback"]["audio"]["max_missing_ms"],
+                            tone_pct=result["audio"]["tone_pct"], quiet_ms=result["audio"]["quiet_ms"],
+                            intentional_skips=q["intentional_skips"], lost_video_slots=q["lost_video_slots"],
                             video_gap_ms=result["playback"]["video"]["max_missing_ms"]))
     with (args.out / "comparison.csv").open("w", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=results[0])

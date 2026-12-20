@@ -23,6 +23,8 @@ func run() throws {
     var last: UInt64?
     var maxGap = 0.0
     var previous = -1
+    var firstRead: UInt64?
+    var arrivalBytes: [Int] = []
     var missing: FileHandle?
     if ProcessInfo.processInfo.environment["HARNESS_PACKETS"] == "1" {
         let path = output.deletingLastPathComponent().appendingPathComponent("missing.csv")
@@ -54,6 +56,10 @@ func run() throws {
         }
         last = now
         let payload = packet.dropFirst(workload.paced ? 0 : 188)
+        if firstRead == nil { firstRead = now }
+        let bin = Int((now - firstRead!) / 1_000_000_000)
+        while arrivalBytes.count <= bin { arrivalBytes.append(0) }
+        arrivalBytes[bin] += payload.count
         try received.write(contentsOf: payload)
     }
     try received.synchronize()
@@ -71,8 +77,9 @@ func run() throws {
         "sent": expected, "received": delays.count, "identical": identical && delays.count == expected,
         "max_gap_ms": maxGap, "p95_ms": delays.isEmpty ? 0 : delays[delays.count * 95 / 100],
         "sender_retransmits": stats.pktRetransTotal, "naks": stats.pktRecvNakTotal,
-        "repair_requests": stream.repairRequests(),
+        "repair_requests": stream.repairRequests(), "repair_suppressed": stream.repairSuppressed(),
         "sender_drops": stats.pktSndDropTotal, "relay_restarts": stream.restartCounts(ports: ports),
+        "arrival_bytes_per_second": arrivalBytes,
         "source_per_second": source, "delivered_per_second": delivery, "gap_ms_per_second": gaps,
     ]
     FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: result) + Data([10]))

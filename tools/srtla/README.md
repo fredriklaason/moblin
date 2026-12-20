@@ -96,14 +96,20 @@ Compare bitrate policies on one route, or run one at a time.
 ```
 
 The comparison runs fixed, Fight and BELABOX sequentially. `--adaptive`
-adds the experimental delay controller. `--mode` selects the same sender
-policy for each run. The comparison verifies the
+adds the experimental delay controller. `--survival` includes that controller
+and all three extensions described below. `--mode` selects the same sender
+policy for each run. The comparison uses the first run's lossless MKV as
+the input to the other runs, verifies the
 lossless source hash and identical route bytes, then writes
 `report/compare/comparison.csv` with a pass flag for each policy. A failed
 quality check remains a valid comparison. Open `report/compare/index.html` to
 switch controllers and slide between the source and either decoded stage at
 the same source timestamp. The chosen moment is the lowest transport
 SSIM across the selected policies. Use the full-run metrics for averages.
+To inspect a particular return to live, run
+`python3 tools/srtla/review.py /tmp/links --at 53.5` on a completed
+comparison. This writes `frame-1605.html` beside the original review and
+selects the controller with the lowest transport SSIM at that instant.
 Use the individual harness with
 `--check` for a regression gate.
 
@@ -126,6 +132,115 @@ A lost ACK can inflate the age even with ample capacity. Compare usable
 audio and video, longest impairment, end-to-end SSIM and delivery gaps
 before interpreting a higher bitrate as an improvement.
 
+### Measuring time on live video versus clips
+
+For an external bitrate switcher, replay the same captures at several
+cutoffs. The [switch route](routes/switch.csv) models walking out of Wi-Fi
+coverage, fluctuating cellular capacity, then a loss of cellular service
+while Wi-Fi is weak. The uplink improves at seconds 27 and 49.
+
+```sh
+./tools/srtla/field.py --video greenwich
+./tools/srtla/compare.py --trace tools/srtla/routes/switch.csv --seconds 60 \
+    --video tools/srtla/.build/field/greenwich.webm --video-kbps 4500 \
+    --mode repair --receiver belabox-patched --recovery --out /tmp/links
+./tools/srtla/switcher.py /tmp/links/{adaptive,recovery,roam,fight,belabox} --matched --out /tmp/cuts
+./tools/srtla/switcher.py /tmp/links/{adaptive,recovery,roam,fight,belabox} --out /tmp/hysteresis \
+    --thresholds 800 --margin-kbps 1200 --cut-seconds 1 --return-seconds 3
+```
+
+`--recovery` adds adaptive and the harness-only `--abr recovery` and
+`--abr roam` variants to the comparison. Recovery uses the early collapse detector, keeps the full
+video format and probes upward more quickly after three quiet samples.
+Roam also adjusts the RTT baseline when the lowest RTT in the last
+20 samples exceeds the 30-second minimum. The adjustment is capped
+at 10% of the latency budget. This lets a cellular handoff replace an
+old Wi-Fi baseline while preserving a limit on how much queueing can be
+discounted. Neither controller sees the route or the switcher's thresholds.
+
+The default simulation starts live. One full second below 800, 1000,
+1200, 1500, 1800 or 2000 kbps switches to clips for the next second.
+It returns after either one or three consecutive seconds at or above the
+cutoff. The second example cuts below 800 and needs three seconds at or
+above 2000 to return. Startup counts. An unfinished return at the end of
+the recording does not count as a second cut.
+
+The default rate counts bytes delivered by libsrt after recovery, including
+audio and MPEG-TS overhead. It excludes network headers and duplicate
+retries. One-second bins start at the first read. Missing trailing bins
+count as zero and bytes draining after the test duration do not extend it.
+The picture timeline uses the corresponding source seconds. This is an
+approximation if playout is delayed or the switcher measures a different
+feed or window. For older captures without arrival logs, `--basis media`
+estimates the rate from received TS offsets and presentation timestamps.
+Keep these results separate from receiver timing measurements.
+
+- `switches.csv` separates clip time, active live A/V and impaired live
+  time. Active slots need decoded audio, video less than 200 ms old and
+  transport luma SSIM of at least 0.95. `live_ssim` compares the live
+  picture with the original footage. It excludes time spent showing clips.
+- `short_returns` counts returns followed by another cut in under ten
+  seconds. `events.csv` gives the transition times and triggering rates.
+- `--matched` checks that all sender and controller pairs ran the same
+  seeds, with matching duration, latency, receiver, ceiling, source hash
+  and route bytes within each seed. `matched.csv` pools time and event
+  counts across seeds, weighting live SSIM by time on air.
+- `seconds.csv` gives receiver kbps, active slots out of 30 and viewer
+  SSIM per second. Inspect this alongside the decoded audio measurements.
+  The replay simulates decisions only. It does not control OBS or play clips.
+
+### Degrading gracefully when all links slow down
+
+The [surge route](routes/surge.csv) starts with Wi-Fi and two cellular
+connections. At second 6, Wi-Fi disappears and both cellular links slow.
+From seconds 10 to 15, they offer only 280 kbps combined. They recover
+in stages and Wi-Fi returns at second 23. This is a modeled event.
+
+```sh
+./tools/srtla/field.py --video shibuya
+./tools/srtla/compare.py --trace tools/srtla/routes/surge.csv --seconds 30 \
+    --video tools/srtla/.build/field/shibuya.webm --video-kbps 4500 \
+    --mode guarded --receiver belabox-patched --survival --out /tmp/surge
+```
+
+All three extensions are opt-in experiments in the harness. They only
+see live sender statistics. The replay's future link capacities are hidden.
+
+| `--abr` | Behavior added to the previous row |
+| --- | --- |
+| adaptive | Uses oldest pending age and recent RTT to control the video target |
+| early | Detects rapidly rising age, using growing flight size, NAKs or RTT to confirm a collapse |
+| ladder | Can step from 720p30 to 360p15 to 180p5 under sustained pressure |
+| survival | Can stop encoding video while continuing AAC when even the lowest tier is congested |
+
+The collapse detector requires three confirmed rising samples or four
+without confirmation. Drops and a rapidly growing backlog near the deadline
+can trigger an earlier cut. `adaptive.csv` distinguishes detector triggers
+from bitrate changes. The controller may already be in a cooldown.
+
+The video ladder uses both smoothed packet age and RTT inflation. An old
+unacknowledged packet alone cannot turn off video. Survival attempts a
+video restart after at most four seconds in audio-only mode and can
+fall back again. Each video transition starts a new x264 encoder with
+an intra frame. `bitrate.csv` retains one row per 30 Hz source tick. Tier
+0 means full resolution, 1 means half, 2 means quarter and 3 means audio
+only. A zero video target in tier 3 excludes audio and transport overhead.
+
+All live policies use the same MPEG-TS muxer. It sends a tick's AAC frames
+together, keeps the program clock running through video pauses and repeats
+program tables at keyframes and at least once per second. The encoder reads
+a big-endian 32-bit request per tick, with the tier in the high byte and
+video kbps in the low 24 bits. Its response is a big-endian byte count
+followed by whole 188-byte TS packets. Encoded timestamps have a fixed
+one-second offset. Picture comparison aligns on the encoded start time.
+
+For a separate audio budget experiment, pass `--audio-kbps 64` to the
+harness or soak runner when generating the fixture. The default is 128.
+The bitrate stays fixed for the entire recording. Both runs in a pair
+should use identical AAC input.
+
+### Reading audio and video results
+
 Each completed capture produces the following evidence.
 
 - `comparison.png` shows the input, encoded picture and receiver picture
@@ -145,6 +260,18 @@ Each completed capture produces the following evidence.
   Compression softness can still produce 100% continuity. Check viewer
   SSIM and the pictures too. Audio timestamps do not prove audibility.
   FFmpeg checks the test tone separately.
+- `active_av_pct` also accepts a held picture less than 200 ms old, so
+  scheduled 5 fps can count as moving video. `usable_pct` keeps the
+  original 30 fps requirement. Both drop when video pauses for audio.
+  `intentional_skips` counts omitted source slots and `lost_video_slots`
+  counts scheduled video slots missing at the decoder. A held image can
+  look identical on both sides of the network even during a video pause.
+- `audio.tone_pct` measures decoded audio in 20 ms windows. Align the
+  received samples to the source timeline, fill gaps with silence, isolate
+  the 997 Hz band and count windows with RMS at or above −45 dBFS.
+  `quiet_ms` and `longest_quiet_ms` include gaps at the ends. This tests
+  continuity of a synthetic signal. It cannot measure intelligibility of
+  speech or the behavior of a particular player's concealment algorithm.
 
 ## Receiver combinations
 
@@ -170,6 +297,26 @@ The BELABOX bitrate controller and receiver are independent choices.
 ./tools/srtla/harness.py --soak --links 3 --seconds 7200 --seed 19 --receiver belabox-patched --abr belabox --out /tmp/walk-19
 ./tools/srtla/harness.py --trace /tmp/walk-19/soak.csv --seconds 7200 --abr fight --out /tmp/replay-19
 ```
+
+Run multiple matched seeds sequentially with one shared lossless source.
+
+```sh
+./tools/srtla/soaks.py --video tools/srtla/.build/field/greenwich.webm \
+    --seconds 1800 --links 3 --seeds 19 73 --video-kbps 4500 \
+    --policies repair/adaptive guarded/adaptive guarded/fight guarded/survival \
+    --out /tmp/soaks-19-73
+```
+
+Use a new directory. Each policy is a sender mode paired with a bitrate
+controller. The runner reverses their order on every other seed. It records
+a row for each completed run in `comparison.csv` after verifying matching
+source and route hashes, duration, seed, receiver, latency and bitrate target
+within the group. Quality failures remain in the comparison. A transport
+or measurement error stops the batch. The example runs eight real-time
+sessions, about four hours plus media preparation and analysis. Shorten it
+with `--seconds 75`. To replay the same fixture using an individual command,
+pass `--reference /path/to/reference.mkv` and the matching `--seconds`
+instead of `--video`. Keep the original file available for picture review.
 
 A soak holds a continuous session for 15 seconds to eight hours. Two or
 three independent signal walks overlap with congestion and outages, with
@@ -360,6 +507,13 @@ defaults. The harness modes work with either bonding receiver.
   half an RTT remains before the configured latency deadline. Delayed
   acknowledgments can trigger extra traffic. Check `repair_requests` and
   observed retransmissions separately.
+- `--mode guarded` adds a limit of two proactive requests per outstanding
+  head packet. It suppresses requests when unsent packets are backing up.
+  A first attempt to recover a missing loss report can proceed even on a
+  path with heavy reordering. Repeat requests are paced and may be suppressed
+  by a burst of NAKs or an inflated RTT. Normal SRT loss requests still run.
+  `repair_suppressed` counts distinct head packets where at least one request
+  was suppressed, including packets repaired later.
 
 The modeled [feedback route](routes/feedback.csv) combines burst loss on
 both uplinks with a congested return path that moves from Wi-Fi to 5G.
@@ -399,8 +553,8 @@ across multiple paths. A missing NAK may have been lost or never sent.
 ```sh
 ./tools/srtla/harness.py --check
 ./tools/srtla/harness.py --only chaos --seconds 24 --seed 19 --check
+(cd tools/srtla && ./build.sh live && swift test -c release)
 python3 -m unittest discover -s tools/srtla
-(cd tools/srtla && ./build.sh && swift test -c release)
 ```
 
 `just test-srtla` accepts the same flags as the script. Use `--list` for names.

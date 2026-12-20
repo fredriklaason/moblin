@@ -2,6 +2,7 @@
 import argparse
 import bisect
 import csv
+import fcntl
 import hashlib
 import heapq
 import json
@@ -21,17 +22,18 @@ from pathlib import Path
 from field import credits
 from packets import PacketTrace, missing_evidence
 from radio import Direction, read_trace, roam
-from quality import compare, availability
+from quality import compare, availability, measure_tone
 from record import Recorder
 
 HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
-MODES = ("classic", "experimental", "failover", "retry", "repair")
+ABR_MODES = ("fight", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "ladder", "survival")
+MODES = ("classic", "experimental", "failover", "retry", "repair", "guarded")
 
 
-def fixture(path, seconds, paced, bitrate, video):
+def fixture(path, seconds, paced, bitrate, video, audio_kbps=128):
     picture = (["-stream_loop", "-1", "-i", video.resolve()] if video else
                ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30"])
     if path.suffix == ".mkv":
@@ -39,7 +41,7 @@ def fixture(path, seconds, paced, bitrate, video):
                         "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", str(seconds),
                         "-map", "0:v:0", "-map", "1:a:0", "-vf", "fps=30,scale=-2:720,format=yuv420p",
                         "-c:v", "libx264", "-threads:v", "2", "-preset", "ultrafast", "-qp", "0", "-bf", "0", "-fflags", "+bitexact",
-                        "-c:a", "aac", "-b:a", "128k", path], check=True)
+                        "-c:a", "aac", "-b:a", f"{audio_kbps}k", path], check=True)
         return
     subprocess.run([
         "ffmpeg", "-v", "error", "-y", *picture,
@@ -47,7 +49,7 @@ def fixture(path, seconds, paced, bitrate, video):
         "-map", "0:v:0", "-map", "1:a:0",
         *(["-vf", "fps=30,scale=-2:720,format=yuv420p"] if video else []),
         "-c:v", "libx264", "-threads:v", "1", "-preset", "veryfast", "-b:v", f"{bitrate}k",
-        "-maxrate", f"{int(bitrate * 1.1) if paced else 3500}k", "-bufsize", f"{bitrate // 2 if paced else 1500}k", "-g", "30", "-c:a", "aac", "-b:a", "128k",
+        "-maxrate", f"{int(bitrate * 1.1) if paced else 3500}k", "-bufsize", f"{bitrate // 2 if paced else 1500}k", "-g", "30", "-c:a", "aac", "-b:a", f"{audio_kbps}k",
         *(["-bf", "0"] if paced else ["-muxrate", "4512000"]), "-f", "mpegts", path,
     ], check=True)
 
@@ -287,7 +289,7 @@ def write_timeline(folder, names, timeline, result):
 def run(args, scenario, profiles, counts):
     folder = args.out / scenario
     folder.mkdir(exist_ok=True)
-    source = args.out / ("reference.mkv" if args.abr else "source.ts")
+    source = args.reference or args.out / ("reference.mkv" if args.abr else "source.ts")
     output = folder / "received.ts"
     for artifact in ("adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
         (folder / artifact).unlink(missing_ok=True)
@@ -336,6 +338,9 @@ def run(args, scenario, profiles, counts):
                                      changes=sum(a != b for a, b in zip(rates, rates[1:])),
                                      ts_kbps=round((folder / "encoded.ts").stat().st_size * 8 / args.seconds / 1000),
                                      max_encode_lag_ms=max(int(row["late_ms"]) for row in rows))
+            tiers = [int(row["tier"]) for row in rows]
+            result["bitrate"].update(tier_frames=[tiers.count(i) for i in range(4)],
+                                     tier_changes=sum(a != b for a, b in zip(tiers, tiers[1:])))
             checks["schedule"] = len(rows) == args.seconds * 30
         else:
             checks["schedule"] = counts[0] == result["sent"]
@@ -350,11 +355,17 @@ def run(args, scenario, profiles, counts):
     with (folder / "decode.log").open("w") as log:
         decoded = subprocess.run([
             "ffmpeg", "-nostats", "-xerror", "-i", output, "-map", "0:v:0", "-map", "0:a:0",
+            "-fps_mode:v", "passthrough", "-enc_time_base:v", "demux",
             "-af", "silencedetect=noise=-45dB:d=0.1", "-progress", "pipe:1", "-f", "null", "-",
         ], stdout=subprocess.PIPE, stderr=log, text=True)
     progress = dict(line.split("=", 1) for line in decoded.stdout.splitlines() if "=" in line)
     result["frames"] = int(progress.get("frame", 0))
-    checks["decoded"] = decoded.returncode == 0 and result["frames"] == args.seconds * 30
+    encoded = folder / "encoded.ts" if args.abr else source
+    expected_frames = args.seconds * 30
+    if args.abr in ("ladder", "survival"):
+        expected_frames = playback(encoded)["video"]["frames"]
+    result["expected_frames"] = expected_frames
+    checks["decoded"] = decoded.returncode == 0 and result["frames"] == expected_frames and expected_frames > 0
     if checks["decoded"]:
         checks["tone"] = "silence_start" not in (folder / "decode.log").read_text()
     else:
@@ -364,12 +375,16 @@ def run(args, scenario, profiles, counts):
                 "aresample=48000:async=1,silencedetect=noise=-45dB:d=0.1", "-f", "null", "-",
             ], stderr=log)
         checks["tone"] = audio.returncode == 0 and "silence_start" not in (folder / "audio.log").read_text()
-    encoded = folder / "encoded.ts" if args.abr else source
+    try:
+        result["audio"] = measure_tone(encoded, output, args.seconds)
+        checks["tone"] = checks["tone"] and result["audio"]["longest_quiet_ms"] < 100
+    except (subprocess.CalledProcessError, ValueError, KeyError, IndexError):
+        checks["tone"] = False
     try:
         quality, wire = compare(folder, args.seconds, encoded, source if args.abr else args.video)
         quality.update(availability(encoded, output, wire))
         result["quality"] = quality
-        checks["picture"] = quality["usable_pct"] == 100
+        checks["picture"] = quality["impaired_slots"] == 0
     except (subprocess.CalledProcessError, ValueError, KeyError, IndexError) as error:
         result["quality_error"] = f"{type(error).__name__} (see quality.log)"
         checks["picture"] = False
@@ -388,9 +403,11 @@ def main():
     parser.add_argument("--links", type=int, choices=[2, 3], default=3)
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--packets", action="store_true", help="Log send attempts, received NAK ranges and missing message ranges")
-    parser.add_argument("--abr", choices=["fight", "belabox", "fixed", "adaptive"])
+    parser.add_argument("--abr", choices=ABR_MODES)
     parser.add_argument("--receiver", choices=["stock", "patched", "belabox", "belabox-patched"], default="stock")
     parser.add_argument("--video", type=Path, help="Local video for a frame-paced route")
+    parser.add_argument("--reference", type=Path, help="Reuse a lossless reference.mkv from a live run")
+    parser.add_argument("--audio-kbps", type=int, help="AAC tone target for generated street fixtures (default 128)")
     parser.add_argument("--video-kbps", type=int, default=3200)
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--latency", type=int, default=1000)
@@ -408,6 +425,12 @@ def main():
         parser.error("--abr and --record need --irl, --trace or a street route")
     if args.out is None:
         args.out = HERE / "report" / ("irl" if paced else "")
+    if args.audio_kbps is not None and (not paced or args.reference or not 32 <= args.audio_kbps <= 192):
+        parser.error("--audio-kbps requires a generated street fixture and 32–192 kbps")
+    if args.reference:
+        if not args.abr or args.video or not args.reference.is_file() or args.reference.suffix != ".mkv":
+            parser.error("--reference requires --abr and an existing harness MKV instead of --video")
+        args.reference = args.reference.resolve()
     if args.video and (not paced or not args.video.is_file() or
                        args.video.resolve() in [(args.out / file).resolve() for file in ("source.ts", "reference.mkv")]):
         parser.error("--video requires an existing local file outside the source.ts output and an IRL route")
@@ -434,12 +457,28 @@ def main():
             parser.error(str(exc))
     if not 3 <= args.seconds <= (28800 if args.soak or args.trace else 3600) or not 120 <= args.latency <= 10000:
         parser.error("Use up to 3600 seconds per built-in route or 28800 for traces, and 120–10000 ms latency")
-    subprocess.run([HERE / "build.sh", "live" if args.abr else "fixed"], check=True)
-    if args.receiver != "stock":
-        subprocess.run([HERE / "peers.sh", args.receiver], check=True)
+    (HERE / ".build").mkdir(exist_ok=True)
+    with (HERE / ".build" / "harness.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        subprocess.run([HERE / "build.sh", "live" if args.abr else "fixed"], check=True)
+        if args.receiver != "stock":
+            subprocess.run([HERE / "peers.sh", args.receiver], check=True)
     args.out.mkdir(parents=True, exist_ok=True)
-    source_path = args.out / ("reference.mkv" if args.abr else "source.ts")
-    fixture(source_path, args.seconds, paced, args.video_kbps, args.video)
+    source_path = args.reference or args.out / ("reference.mkv" if args.abr else "source.ts")
+    if args.reference:
+        meta = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "stream=codec_name,avg_frame_rate,pix_fmt:format=duration",
+            "-of", "json", source_path,
+        ]))
+        streams = meta["streams"]
+        if (len(streams) != 2 or streams[0].get("avg_frame_rate") != "30/1" or
+                streams[0].get("pix_fmt") != "yuv420p" or streams[1].get("codec_name") != "aac" or
+                abs(float(meta["format"]["duration"]) - args.seconds) > 0.1):
+            parser.error("--reference must be a harness 30 fps YUV420P/AAC clip matching --seconds")
+    else:
+        if source_path.is_symlink():
+            parser.error("Refusing to overwrite a linked fixture")
+        fixture(source_path, args.seconds, paced, args.video_kbps, args.video, args.audio_kbps or 128)
     if args.abr:
         counts = None
     elif paced:
@@ -459,11 +498,23 @@ def main():
                   receiver_library="Moblin Catalyst" if args.receiver.endswith("patched") else "Homebrew",
                   belabox_revision="37862da3d0c13b46956efd3f88877053293d97d6" if args.receiver.startswith("belabox") else None,
                   host_libsrt=subprocess.check_output(["pkg-config", "--modversion", "srt"], text=True).strip(),
+                  harness_modified=bool(subprocess.check_output(
+                      ["git", "status", "--porcelain", "--", "."], cwd=HERE)),
                   revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
                   results=results)
+    if args.reference:
+        report["reference"] = str(args.reference)
+    else:
+        report["audio_kbps"] = args.audio_kbps or 128
     lines = ["# Moblin SRTLA", "",
              f"{args.receiver}, {args.mode}, {args.seconds} s, {args.video_kbps} kbps video, {args.latency} ms, seed {args.seed}", ""]
     sources = credits(args.video, args.trace)
+    if args.reference:
+        previous = args.reference.with_name("report.json")
+        if previous.is_file() and args.reference.name == "reference.mkv":
+            original = json.loads(previous.read_text())
+            if original.get("source_sha256") == report["source_sha256"]:
+                sources.extend(row for row in original.get("sources", []) if row[0].startswith("Video excerpt"))
     if sources:
         report["sources"] = sources
         lines.extend(f"[{title}]({url}) · [License]({license_url})  " for title, url, license_url in sources)
@@ -493,9 +544,15 @@ def main():
         print(lines[-1], flush=True)
         if "quality" in result:
             quality = result["quality"]
+            lines.append(f"  - {quality['active_av_pct']}% A/V with a picture under 200 ms old, "
+                         f"{quality['intentional_skips']} skipped and {quality['lost_video_slots']} lost video slots")
             lines.append(f"  - {quality['usable_pct']}% usable A/V slots, {quality['longest_impaired_ms']} ms "
                          f"longest impairment. Luma SSIM for encoder {quality['encode']['ssim_y']}, "
                          f"transport {quality['wire']['ssim_y']}, end to end {quality['viewer']['ssim_y']}")
+        if "audio" in result:
+            sound = result["audio"]
+            lines.append(f"  - Tone present in {sound['tone_pct']}% of 20 ms windows, "
+                         f"{sound['quiet_ms']} ms quiet, longest gap {sound['longest_quiet_ms']} ms")
         if "bitrate" in result:
             rate = result["bitrate"]
             lines.append(f"  - {args.abr} requested {rate['min_kbps']}–{rate['max_kbps']} kbps, "

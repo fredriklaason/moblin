@@ -9,7 +9,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private let frames: Int
     private let input: String
     private let folder: URL
-    private let rate: Atomic<UInt32>
+    private let requestWord: Atomic<UInt32>
     private var bytes: Int64 = 0
     private var transport: Int64
     private var algorithm: AdaptiveBitrate?
@@ -25,20 +25,20 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         frames = Int(env["HARNESS_SECONDS"]!)! * 30
         self.latency = Int32(latency)
         transport = Int64(target)
-        rate = Atomic(min(target, UInt32(adaptiveBitrateStart)))
+        requestWord = Atomic(VideoTier.full.request(bitrate: min(target, UInt32(adaptiveBitrateStart))))
         if mode == "fight" {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
         } else if mode == "belabox" {
             algorithm = AdaptiveBitrateSrtBelabox(targetBitrate: target, delegate: self)
-        } else if mode == "adaptive" {
-            adaptive = AdaptiveController(target: target, latencyMs: self.latency)
+        } else if ["adaptive", "early", "recovery", "roam", "ladder", "survival"].contains(mode) {
+            adaptive = AdaptiveController(target: target, latencyMs: self.latency, mode: mode)
         } else {
-            rate.mutate { $0 = target }
+            requestWord.mutate { $0 = VideoTier.full.request(bitrate: target) }
         }
     }
 
     func adaptiveBitrateSetVideoStreamBitrate(bitrate: UInt32) {
-        rate.mutate { $0 = min(bitrate, target) }
+        requestWord.mutate { $0 = VideoTier.full.request(bitrate: min(bitrate, target)) }
     }
 
     func start(client: SrtlaClient, stream: Stream) {
@@ -81,7 +81,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
 
     private func startAdaptive(_ adaptive: AdaptiveController, stream: Stream) throws {
         let header = "ms,bitrate_kbps,age_ms,send_kbps,rtt_ms,base_rtt_ms,in_flight,excess_ms,"
-            + "state\n"
+            + "state,trigger,naks,sender_drops\n"
         let path = folder.appendingPathComponent("adaptive.csv")
         try Data(header.utf8).write(to: path)
         let log = try FileHandle(forWritingTo: path)
@@ -92,11 +92,12 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             let stats = stream.stats()
             let age = stream.pendingMs()
             adaptive.update(stats: stats, pendingMs: Double(age), now: now)
-            self.rate.mutate { $0 = UInt32(adaptive.bitrate) }
+            self.requestWord.mutate { $0 = adaptive.tier.request(bitrate: UInt32(adaptive.bitrate)) }
             let line = [
                 String(Int(now * 1000)), String(adaptive.bitrate / 1000), String(age),
                 String(Int(stats.mbpsSendRate * 1000)), String(stats.msRtt), String(adaptive.baseRtt),
                 String(stats.pktFlightSize), String(Int(adaptive.excess)), adaptive.state,
+                adaptive.trigger, String(stats.pktRecvNakTotal), String(stats.pktSndDropTotal),
             ].joined(separator: ",") + "\n"
             do {
                 try log.write(contentsOf: Data(line.utf8))
@@ -118,7 +119,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         try Data().write(to: sent)
         let file = try FileHandle(forWritingTo: sent)
         let csv = folder.appendingPathComponent("bitrate.csv")
-        try Data("frame,target_kbps,ts_bytes,rtt_ms,in_flight,late_ms\n".utf8).write(to: csv)
+        try Data("frame,target_kbps,ts_bytes,rtt_ms,in_flight,late_ms,tier\n".utf8).write(to: csv)
         let log = try FileHandle(forWritingTo: csv)
         try log.seekToEnd()
         try helper.run()
@@ -129,16 +130,20 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             let deadline = start + .microseconds(us)
             let delay = clock.now.duration(to: deadline).microseconds
             if delay > 0 { Thread.sleep(forTimeInterval: Double(delay) / 1e6) }
-            let kbps = max(rate.value / 1000, 1)
-            try request.fileHandleForWriting.write(contentsOf: kbps.bigEndian.data)
+            let word = requestWord.value
+            let kbps = word & 0x00FF_FFFF
+            try request.fileHandleForWriting.write(contentsOf: word.bigEndian.data)
             let size = try reply.fileHandleForReading.exact(4).getUInt32Be()
-            guard size > 0, size < 8_000_000, size % 188 == 0 else { throw "Invalid encoded frame" }
-            let frame = try reply.fileHandleForReading.exact(Int(size))
+            guard size < 8_000_000, size % 188 == 0, size > 0 || word >> 24 != 0 else {
+                throw "Invalid encoded frame"
+            }
+            let frame = size == 0 ? Data() : try reply.fileHandleForReading.exact(Int(size))
             if i == 0 { start = clock.now }
             let late = (start + .microseconds(us)).duration(to: clock.now).milliseconds
             let stats = stream.stats()
-            let line = "\(i),\(kbps),\(size),\(stats.msRtt),\(stats.pktFlightSize),\(late)\n"
+            let line = "\(i),\(kbps),\(size),\(stats.msRtt),\(stats.pktFlightSize),\(late),\(word >> 24)\n"
             try log.write(contentsOf: Data(line.utf8))
+            if frame.isEmpty { continue }
             try file.write(contentsOf: frame)
             srtlaClientQueue.async { stream.frame(frame, us: us) }
         }

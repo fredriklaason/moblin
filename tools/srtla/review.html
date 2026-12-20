@@ -21,24 +21,25 @@ footer{margin:8px 0 14px}small,footer,.muted{color:var(--muted-foreground,#64697
 <figure><img id="output" alt="Selected stream frame"><img id="original" alt="Original source frame"></figure>
 <footer>Input<input type="range" min="0" max="100" value="50" aria-label="Input image fraction"><span id="side"></span></footer>
 <div id="rates"></div><strong id="duration"></strong><section></section>
-<small>Each 1/30 s slot needs both audio and video timestamps and a transport luma SSIM of at least 0.95.</small>
+<small>An intentional video skip counts as an impaired slot. Each 1/30 s slot needs both audio and video timestamps and a transport luma SSIM of at least 0.95.</small>
 <script>
 const data=__REPORT__;
 const el=s=>document.querySelector(s);
 const buttons=data.rows.map(row=>{
  const button=document.createElement("button");
- button.textContent=({fixed:"Fixed",fight:"Fight",belabox:"BELABOX",adaptive:"Adaptive"})[row.policy];
+ button.textContent=({fixed:"Fixed",fight:"Fight",belabox:"BELABOX",adaptive:"Adaptive",early:"Early",recovery:"Recovery",roam:"Roam",ladder:"Ladder",survival:"Survival"})[row.policy];
  el("nav").insertBefore(button,el("select"));
  return button;
 });
 let choice=0;
-el("#moment").textContent="Same frame at "+(data.frame/30).toFixed(2)+" s · Lowest transport SSIM in "+buttons[data.selected].textContent;
+el("#moment").textContent="Same frame at "+(data.frame/30).toFixed(2)+" s · Lowest transport SSIM "+(data.custom?"at this time":"in the run")+" · "+buttons[data.selected].textContent;
 el("#original").src=data.images[0];
 function select(i){
  choice=i; const stage=el("select").selectedIndex,row=data.rows[i];
  buttons.forEach((b,j)=>b.setAttribute("aria-pressed",j===i));
  el("#output").src=data.images[1+2*i+stage];el("#side").textContent=buttons[i].textContent+" · "+el("select").value;
  el("#rates").textContent="Run mean · "+row.ts_kbps+" kbps TS · "+(+row[stage?"encoder_ssim":"viewer_ssim"]).toFixed(4)+" luma SSIM vs input · "+row.missing+" missing messages";
+ if(row.tone_pct)el("#rates").textContent+=" · "+row.tone_pct+"% tone present · "+row.intentional_skips+" skipped and "+row.lost_video_slots+" lost video slots";
 }
 el("input").oninput=e=>el("figure").style.setProperty("--split",e.target.value+"%");
 el("select").onchange=()=>select(choice);
