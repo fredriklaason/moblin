@@ -14,5 +14,6 @@ done
 swift build -c release
 if [[ ${1:-} == live ]]; then
     clang -O2 native/health.c $(pkg-config --cflags --libs libavformat libavcodec libavutil) -o .build/health
-    clang -O2 native/encode.c $(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale x264) -o .build/encode
+    clang -O2 native/encode.c $(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale x264) \
+        -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation -o .build/encode
 fi

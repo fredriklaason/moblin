@@ -7,6 +7,7 @@
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <x264.h>
+#include <VideoToolbox/VideoToolbox.h>
 
 #define TIERS 3
 #define AUDIO_ONLY 3
@@ -17,13 +18,25 @@
 static const int steps[TIERS] = {1, 2, 6};
 
 typedef struct {
+    uint8_t *data;
+    int size, capacity, keyframe, frames;
+    OSStatus status;
+} Output;
+
+typedef struct {
     x264_t *encoder;
     x264_param_t param;
     struct SwsContext *scaler;
     AVFrame *picture;
     int kbps;
     int64_t pts;
+    int width, height, step;
+    VTCompressionSessionRef session;
+    Output output;
 } Tier;
+
+static int hardware;
+static int keyframe_seconds = 1;
 
 static void check(int rc) {
     if (rc < 0) {
@@ -46,6 +59,15 @@ static void rate(x264_param_t *p, int kbps) {
 static void setup_tier(Tier *t, int index, AVCodecContext *decoder) {
     int width = index ? (decoder->width >> index) & ~1 : decoder->width;
     int height = index ? (decoder->height >> index) & ~1 : decoder->height;
+    t->width = width;
+    t->height = height;
+    t->step = steps[index];
+    if (hardware) {
+        t->scaler = sws_getContext(decoder->width, decoder->height, AV_PIX_FMT_YUV420P, width, height,
+                                   AV_PIX_FMT_NV12, SWS_BILINEAR, NULL, NULL, NULL);
+        if (!t->scaler) fail("scaler");
+        return;
+    }
     x264_param_t *p = &t->param;
     if (x264_param_default_preset(p, "veryfast", "zerolatency") < 0) fail("x264 preset");
     p->i_csp = X264_CSP_I420;
@@ -57,8 +79,7 @@ static void setup_tier(Tier *t, int index, AVCodecContext *decoder) {
     p->i_timebase_den = 30;
     p->b_vfr_input = 0;
     p->i_threads = 2;
-    const char *interval = getenv("HARNESS_KEYFRAME_SECONDS");
-    p->i_keyint_max = (interval && !strcmp(interval, "2") ? 60 : 30) / steps[index];
+    p->i_keyint_max = 30 * keyframe_seconds / steps[index];
     p->i_scenecut_threshold = 0;
     p->rc.i_rc_method = X264_RC_ABR;
     p->rc.f_vbv_buffer_init = 0.5;
@@ -83,8 +104,203 @@ static void open_tier(Tier *t, int kbps) {
     if (!t->encoder) fail("x264 open");
 }
 
+
+static void append(Output *o, const void *bytes, size_t n) {
+    if (o->size + (int)n > o->capacity) {
+        o->capacity = (o->size + (int)n) * 2;
+        o->data = realloc(o->data, o->capacity);
+        if (!o->data) fail("out of memory");
+    }
+    memcpy(o->data + o->size, bytes, n);
+    o->size += (int)n;
+}
+
+static const uint8_t start_code[4] = {0, 0, 0, 1};
+
+static void vt_output(void *context, void *frame, OSStatus status, VTEncodeInfoFlags flags,
+                      CMSampleBufferRef sample) {
+    (void)frame;
+    Output *o = context;
+    if (status != noErr || (flags & kVTEncodeInfo_FrameDropped) || !sample) {
+        o->status = status != noErr ? status : -1;
+        return;
+    }
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    int keyframe = 1;
+    if (attachments && CFArrayGetCount(attachments)) {
+        CFDictionaryRef a = CFArrayGetValueAtIndex(attachments, 0);
+        CFBooleanRef notSync = CFDictionaryGetValue(a, kCMSampleAttachmentKey_NotSync);
+        keyframe = !(notSync && CFBooleanGetValue(notSync));
+    }
+    int nalLength = 4;
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+    size_t sets = 0;
+    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &sets, &nalLength) != noErr)
+        fail("VideoToolbox parameter sets");
+    if (keyframe) {
+        for (size_t i = 0; i < sets; i++) {
+            const uint8_t *set;
+            size_t n;
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &n, NULL, NULL) != noErr)
+                fail("VideoToolbox parameter set");
+            append(o, start_code, 4);
+            append(o, set, n);
+        }
+    }
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+    size_t total;
+    char *bytes;
+    CMBlockBufferRef contiguous = NULL;
+    if (!CMBlockBufferIsRangeContiguous(block, 0, 0)) {
+        if (CMBlockBufferCreateContiguous(NULL, block, NULL, NULL, 0, 0, 0, &contiguous) != noErr)
+            fail("VideoToolbox block");
+        block = contiguous;
+    }
+    if (CMBlockBufferGetDataPointer(block, 0, NULL, &total, &bytes) != noErr) fail("VideoToolbox data");
+    for (size_t at = 0; at + nalLength <= total;) {
+        size_t n = 0;
+        for (int i = 0; i < nalLength; i++) n = n << 8 | (uint8_t)bytes[at + i];
+        at += nalLength;
+        if (at + n > total) fail("VideoToolbox NAL length");
+        append(o, start_code, 4);
+        append(o, bytes + at, n);
+        at += n;
+    }
+    if (contiguous) CFRelease(contiguous);
+    o->keyframe = keyframe;
+    o->frames++;
+}
+
+static void vt_set(VTCompressionSessionRef s, CFStringRef key, CFTypeRef value) {
+    OSStatus status = VTSessionSetProperty(s, key, value);
+    if (status != noErr) {
+        fprintf(stderr, "Encoder error: VideoToolbox property %s: %d\n",
+                CFStringGetCStringPtr(key, kCFStringEncodingUTF8), (int)status);
+        exit(1);
+    }
+}
+
+static void vt_set_number(VTCompressionSessionRef s, CFStringRef key, CFNumberType type, const void *value) {
+    CFNumberRef number = CFNumberCreate(NULL, type, value);
+    vt_set(s, key, number);
+    CFRelease(number);
+}
+
+static void vt_rate(Tier *t, int kbps) {
+    int bps = kbps * 1000;
+    vt_set_number(t->session, kVTCompressionPropertyKey_AverageBitRate, kCFNumberIntType, &bps);
+    double bytes = bps * 1.2 / 8, seconds = 1;
+    CFNumberRef limits[2] = {CFNumberCreate(NULL, kCFNumberDoubleType, &bytes),
+                             CFNumberCreate(NULL, kCFNumberDoubleType, &seconds)};
+    CFArrayRef array = CFArrayCreate(NULL, (const void **)limits, 2, &kCFTypeArrayCallBacks);
+    vt_set(t->session, kVTCompressionPropertyKey_DataRateLimits, array);
+    CFRelease(array);
+    CFRelease(limits[0]);
+    CFRelease(limits[1]);
+    t->kbps = kbps;
+}
+
+static void vt_open(Tier *t, int kbps) {
+    if (t->session) {
+        VTCompressionSessionInvalidate(t->session);
+        CFRelease(t->session);
+        t->session = NULL;
+    }
+    const void *keys[] = {kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder};
+    const void *values[] = {kCFBooleanTrue};
+    CFDictionaryRef spec = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    OSStatus status = VTCompressionSessionCreate(NULL, t->width, t->height, kCMVideoCodecType_H264, spec, NULL,
+                                                 NULL, vt_output, &t->output, &t->session);
+    CFRelease(spec);
+    if (status != noErr) {
+        fprintf(stderr, "Encoder error: no hardware H.264 encoder for %dx%d: %d\n", t->width, t->height,
+                (int)status);
+        exit(1);
+    }
+    CFBooleanRef used = NULL;
+    if (VTSessionCopyProperty(t->session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL,
+                              &used) != noErr || used != kCFBooleanTrue)
+        fail("VideoToolbox did not confirm a hardware encoder");
+    CFRelease(used);
+    CFStringRef id = NULL;
+    char name[256] = "unknown";
+    if (VTSessionCopyProperty(t->session, kVTCompressionPropertyKey_EncoderID, NULL, &id) == noErr && id) {
+        CFStringGetCString(id, name, sizeof(name), kCFStringEncodingUTF8);
+        CFRelease(id);
+    }
+    fprintf(stderr, "Encoder: videotoolbox hardware=1 %s %dx%d\n", name, t->width, t->height);
+    vt_set(t->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+    vt_set(t->session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
+    vt_set(t->session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+    vt_set(t->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    int fps = 30 / t->step, interval = 30 * keyframe_seconds / t->step;
+    vt_set_number(t->session, kVTCompressionPropertyKey_ExpectedFrameRate, kCFNumberIntType, &fps);
+    vt_set_number(t->session, kVTCompressionPropertyKey_MaxKeyFrameInterval, kCFNumberIntType, &interval);
+    vt_set_number(t->session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kCFNumberIntType,
+                  &keyframe_seconds);
+    vt_rate(t, kbps);
+    if (VTCompressionSessionPrepareToEncodeFrames(t->session) != noErr) fail("VideoToolbox prepare");
+    t->pts = 0;
+}
+
+static void vt_encode(Tier *t, AVFrame *frame, int idr, int force, int kbps) {
+    if (idr) {
+        vt_open(t, kbps);
+    } else if (t->kbps != kbps) {
+        vt_rate(t, kbps);
+    }
+    CVPixelBufferRef buffer = NULL;
+    if (CVPixelBufferCreate(NULL, t->width, t->height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NULL,
+                            &buffer) != kCVReturnSuccess)
+        fail("pixel buffer");
+    if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) fail("pixel buffer lock");
+    uint8_t *planes[4] = {CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+                          CVPixelBufferGetBaseAddressOfPlane(buffer, 1)};
+    int strides[4] = {(int)CVPixelBufferGetBytesPerRowOfPlane(buffer, 0),
+                      (int)CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)};
+    sws_scale(t->scaler, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, planes, strides);
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    CFDictionaryRef options = NULL;
+    if (idr || force) {
+        const void *keys[] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
+        const void *values[] = {kCFBooleanTrue};
+        options = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                     &kCFTypeDictionaryValueCallBacks);
+    }
+    t->output.size = 0;
+    t->output.frames = 0;
+    t->output.status = noErr;
+    CMTime pts = CMTimeMake(t->pts++ * t->step, 30);
+    OSStatus status = VTCompressionSessionEncodeFrame(t->session, buffer, pts, CMTimeMake(t->step, 30), options,
+                                                      NULL, NULL);
+    if (options) CFRelease(options);
+    CVPixelBufferRelease(buffer);
+    if (status != noErr) fail("VideoToolbox encode");
+    if (VTCompressionSessionCompleteFrames(t->session, kCMTimeInvalid) != noErr) fail("VideoToolbox complete");
+    if (t->output.status != noErr) {
+        fprintf(stderr, "Encoder error: VideoToolbox frame %lld failed or dropped: %d\n", (long long)t->pts - 1,
+                (int)t->output.status);
+        exit(1);
+    }
+    if (t->output.frames != 1 || !t->output.size) fail("VideoToolbox produced no frame");
+    if ((idr || force) && !t->output.keyframe) fail("VideoToolbox ignored keyframe request");
+}
+
 static int encode(AVFormatContext *out, AVStream *v, Tier *t, AVFrame *frame, int64_t pts,
                   int duration, int idr, int force, int kbps) {
+    if (hardware) {
+        vt_encode(t, frame, idr, force, kbps);
+        AVPacket packet = {0};
+        packet.data = t->output.data;
+        packet.size = t->output.size;
+        packet.pts = packet.dts = pts;
+        packet.duration = av_rescale_q(duration, (AVRational){1, 30}, v->time_base);
+        packet.flags = t->output.keyframe ? AV_PKT_FLAG_KEY : 0;
+        packet.stream_index = v->index;
+        check(av_write_frame(out, &packet));
+        return t->output.keyframe;
+    }
     if (idr) {
         open_tier(t, kbps);
     } else if (t->kbps != kbps) {
@@ -162,6 +378,13 @@ int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) return 2;
     int first = argc == 5 ? atoi(argv[4]) : 0;
     int frames = atoi(argv[2]);
+    const char *interval = getenv("HARNESS_KEYFRAME_SECONDS");
+    keyframe_seconds = interval && !strcmp(interval, "2") ? 2 : 1;
+    const char *backend = getenv("HARNESS_VIDEO_ENCODER");
+    if (backend && *backend && strcmp(backend, "x264")) {
+        if (strcmp(backend, "videotoolbox")) fail("HARNESS_VIDEO_ENCODER must be x264 or videotoolbox");
+        hardware = 1;
+    }
     AVFormatContext *in = NULL, *out = NULL;
     check(avformat_open_input(&in, argv[1], NULL, NULL));
     check(avformat_find_stream_info(in, NULL));
@@ -269,6 +492,11 @@ int main(int argc, char **argv) {
     }
     for (int t = 0; t < TIERS; t++) {
         if (tiers[t].encoder) x264_encoder_close(tiers[t].encoder);
+        if (tiers[t].session) {
+            VTCompressionSessionInvalidate(tiers[t].session);
+            CFRelease(tiers[t].session);
+        }
+        free(tiers[t].output.data);
         sws_freeContext(tiers[t].scaler);
         av_frame_free(&tiers[t].picture);
     }

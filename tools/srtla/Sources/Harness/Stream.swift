@@ -197,7 +197,10 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
                            keyframePacing: keyframePacing,
                            paceBursts: ProcessInfo.processInfo.environment["HARNESS_PACE_BURSTS"] == "1",
                            adaptivePacing: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_PACING"] == "1",
-                           smoothDeadlines: ProcessInfo.processInfo.environment["HARNESS_SMOOTH_DEADLINES"] == "1")
+                           smoothDeadlines: ProcessInfo.processInfo.environment["HARNESS_SMOOTH_DEADLINES"] == "1",
+                           pacingHoldBudgetMs: ProcessInfo.processInfo.environment["HARNESS_PACING_HOLD_MS"].flatMap(Int.init),
+                           pacingDeadlineDrain: ProcessInfo.processInfo.environment["HARNESS_DEADLINE_DRAIN"] == "1",
+                           pacingRateMultiplier: ProcessInfo.processInfo.environment["HARNESS_PACING_RATE"].flatMap(Double.init))
         sender.delegate = self
     }
 

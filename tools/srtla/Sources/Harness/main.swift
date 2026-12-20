@@ -3,6 +3,10 @@ import libsrt
 
 func run() throws {
     let args = CommandLine.arguments
+    if args.count == 3, args[1] == "reconnect", let port = UInt16(args[2]) {
+        runReconnect(port: port)
+        return
+    }
     guard (8 ... 9).contains(args.count), let latency = UInt16(args[3]) else {
         throw "Expected input, output, latency, mode, schedule and two or three relay ports"
     }

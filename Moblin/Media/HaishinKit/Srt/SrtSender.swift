@@ -503,7 +503,10 @@ struct SrtPacedReplay {
         !pending.isEmpty
     }
 
-    mutating func start(candidates: [SrtReplayCandidate], now: ContinuousClock.Instant, link: SrtlaLinkEstimate? = nil) {
+    mutating func start(candidates: [SrtReplayCandidate],
+                        now: ContinuousClock.Instant,
+                        link: SrtlaLinkEstimate? = nil)
+    {
         cancel()
         pending = Deque(candidates.prefix(Self.maximumPlanned))
         stats.planned += pending.count
@@ -717,6 +720,8 @@ struct SrtKeyframePacingStats: Equatable {
     var retryKbps = 0
     var smooth = false
     var smoothReleases = 0
+    var drain = false
+    var drainReleases = 0
 
     var dictionary: [String: Int] {
         var dictionary = [
@@ -737,6 +742,10 @@ struct SrtKeyframePacingStats: Equatable {
         }
         if smooth {
             dictionary["smoothReleases"] = smoothReleases
+        }
+        if drain {
+            dictionary["drainReleases"] = drainReleases
+            dictionary["holdBudgetMs"] = holdBudgetMs
         }
         return dictionary
     }
@@ -776,8 +785,12 @@ struct SrtKeyframePacer {
     static let offeredRateMultiplier = 1.5
     static let burstBytes = 32000.0
     static let maximumHoldUs: Int64 = 200_000
+    static let deadlineDrainMultiplier = 1.0
     let holdBudgetUs: Int64
     private let paceBursts: Bool
+    private let deadlineDrain: Bool
+    private let rateMultiplier: Double
+    private var drainTokens = 0.0
     private let latencyMs: UInt16
     private let adaptive: Bool
     private let smoothDeadlines: Bool
@@ -797,21 +810,35 @@ struct SrtKeyframePacer {
     private var heldThrough: UInt32?
     private(set) var stats = SrtKeyframePacingStats()
 
-    init(latencyMs: UInt16, paceBursts: Bool = false, adaptive: Bool = false, smoothDeadlines: Bool = false) {
+    init(latencyMs: UInt16,
+         paceBursts: Bool = false,
+         adaptive: Bool = false,
+         smoothDeadlines: Bool = false,
+         holdBudgetMs: Int? = nil,
+         deadlineDrain: Bool = false,
+         rateMultiplier: Double? = nil)
+    {
+        self.rateMultiplier = max(1, rateMultiplier ?? Self.offeredRateMultiplier)
         self.paceBursts = paceBursts
         self.latencyMs = latencyMs
         self.adaptive = adaptive
         self.smoothDeadlines = smoothDeadlines
-        holdBudgetUs = min(Self.maximumHoldUs, Int64(latencyMs) * 1000 / 4)
+        self.deadlineDrain = deadlineDrain
+        if let holdBudgetMs {
+            holdBudgetUs = min(Int64(latencyMs) * 1000 / 2, Int64(min(Int(latencyMs), max(0, holdBudgetMs))) * 1000)
+        } else {
+            holdBudgetUs = min(Self.maximumHoldUs, Int64(latencyMs) * 1000 / 4)
+        }
         stats.adaptive = adaptive
         stats.smooth = smoothDeadlines
-        if adaptive {
+        stats.drain = deadlineDrain
+        if adaptive || deadlineDrain {
             stats.holdBudgetMs = Int(holdBudgetUs / 1000)
         }
     }
 
     var staticRateBps: Double {
-        max(Self.minimumRateBps, Self.offeredRateMultiplier * offeredBps)
+        max(Self.minimumRateBps, rateMultiplier * offeredBps)
     }
 
     var rateBps: Double {
@@ -926,12 +953,17 @@ struct SrtKeyframePacer {
                 smoothTokens = min(Self.burstBytes,
                                    smoothTokens + smoothRateBps(headAgeUs: headAgeUs) / 8 * seconds)
             }
+            if deadlineDrain, isActive, let headAgeUs, headAgeUs >= currentHoldBudgetUs {
+                drainTokens = min(Self.burstBytes,
+                                  drainTokens + Self.deadlineDrainMultiplier * rateBps / 8 * seconds)
+            }
         }
         lastRefill = now
         if isActive, queuedKeyframes == 0, Double(queuedBytes) <= Self.burstBytes {
             isActive = false
             heldThrough = nil
             smoothTokens = 0
+            drainTokens = 0
         }
     }
 
@@ -952,6 +984,13 @@ struct SrtKeyframePacer {
         } else if smoothDeadlines, smoothTokens >= Double(bytes), ageUs < currentHoldBudgetUs {
             smoothTokens -= Double(bytes)
             stats.smoothReleases += 1
+        } else if deadlineDrain, ageUs >= currentHoldBudgetUs, ageUs < 2 * currentHoldBudgetUs {
+            guard drainTokens >= Double(bytes) else {
+                hold(sequenceNumber: sequenceNumber, queued: queued)
+                return false
+            }
+            drainTokens -= Double(bytes)
+            stats.drainReleases += 1
         } else if ageUs >= currentHoldBudgetUs {
             tokens = 0
             stats.deadlineReleases += 1
@@ -1049,13 +1088,19 @@ class SrtSender: @unchecked Sendable {
          keyframePacing: Bool = false,
          paceBursts: Bool = false,
          adaptivePacing: Bool = false,
-         smoothDeadlines: Bool = false)
+         smoothDeadlines: Bool = false,
+         pacingHoldBudgetMs: Int? = nil,
+         pacingDeadlineDrain: Bool = false,
+         pacingRateMultiplier: Double? = nil)
     {
         keyframePacer = keyframePacing
             ? SrtKeyframePacer(latencyMs: latency,
                                paceBursts: paceBursts,
                                adaptive: adaptivePacing,
-                               smoothDeadlines: smoothDeadlines)
+                               smoothDeadlines: smoothDeadlines,
+                               holdBudgetMs: pacingHoldBudgetMs,
+                               deadlineDrain: pacingDeadlineDrain,
+                               rateMultiplier: pacingRateMultiplier)
             : nil
         self.secondChance = secondChance
         self.priorityRetries = priorityRetries
@@ -1148,7 +1193,10 @@ class SrtSender: @unchecked Sendable {
         }
     }
 
-    func repairAfterRegistration(now: ContinuousClock.Instant, link: SrtlaLinkEstimate? = nil, retryOnly: Bool = false) {
+    func repairAfterRegistration(now: ContinuousClock.Instant,
+                                 link: SrtlaLinkEstimate? = nil,
+                                 retryOnly: Bool = false)
+    {
         if state == .connected {
             trySecondChance(evidence: .registration, now: now)
         }

@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from candidates import FLIGHTS, interaction, plan, validation
+from field_cases import GROUP_PROFILES, RTT_PROFILES, SETUP_LOSSES, combined_cases, field_cases, rate_cases
 
 
 def records(folder, attempts, filename):
@@ -28,20 +29,51 @@ def score(root, suite, case):
         raise ValueError(f"{folder}: missed fault")
     if not attempts or any("analysis_error" in a or a["status"] == "error" for a in attempts):
         raise ValueError(f"{folder}: transport or analysis error")
-    expected = dict(abr=arm if suite == "rtt" else "fixed",
+    combined = event.endswith("-restart")
+    paced = arm in ("paced", "drain", "longer", "slower", "extended") or arm.endswith("-paced")
+    if data.get("pacing_rate") != (1.2 if arm in ("slower", "extended") else None):
+        raise ValueError(f"{folder}: wrong pacing multiplier")
+    if data.get("pacing_hold_ms") != {"drain": 100, "longer": 300, "extended": 500}.get(arm) or (
+            data.get("deadline_drain", False) != (arm == "drain")):
+        raise ValueError(f"{folder}: wrong pacing policy")
+    expected = dict(abr=arm.removesuffix("-paced") if suite == "rtt" else "fixed",
                     mode="classic" if suite == "handshake" else "retry",
                     adaptive_registration=suite != "handshake",
-                    retry_handshake=arm == "retry" or event == "slowstart" or event.endswith("-retry"),
-                    recover_group=arm in ("detect", "both"), smart_reconnect=arm in ("probe", "both"),
-                    keyframe_pacing=arm == "paced", pace_bursts=arm == "paced",
-                    expire_group=3.5 if event in ("restart", "partial") else None,
-                    expire_link="wifi" if event == "partial" else None)
+                    retry_handshake=combined or arm == "retry" or event == "slowstart" or event.endswith("-retry") or
+                    event in RTT_PROFILES,
+                    recover_group=combined or arm in ("detect", "both"), smart_reconnect=combined or arm in ("probe", "both"),
+                    keyframe_pacing=paced, pace_bursts=paced,
+                    expire_group=11 if combined else 3.5 if event in ("restart", "partial", *GROUP_PROFILES) else None,
+                    expire_link="wifi" if event in ("partial", "split") else None)
+    if combined or event in GROUP_PROFILES:
+        times = [11] if combined else [3.5, 15.5] if event == "repeat" else [3.5]
+        if [e["scheduled"] for e in data["expiry_events"]] != times or any(
+                not 0 <= e["fired"] - e["scheduled"] <= 0.25 for e in data["expiry_events"]):
+            raise ValueError(f"{folder}: missed receiver change")
+        if data.get("swift_reconnect") or "receiver_returns" in data:
+            returns = data["receiver_returns"]
+            if len(returns) != len(times) or data["recovered"] and any(e["av_s"] is None for e in returns):
+                raise ValueError(f"{folder}: incomplete receiver recovery evidence")
     if any(data[key] != value for key, value in expected.items()):
         raise ValueError(f"{folder}: wrong policy or receiver fault")
+    encoder = data.get("video_encoder", "x264")
+    if encoder == "videotoolbox":
+        for attempt in attempts:
+            if "first_encoded_frame" in attempt:
+                log = (folder / attempt["folder"] / "stream.log").read_text()
+                if "Encoder: videotoolbox hardware=1" not in log:
+                    raise ValueError(f"{folder}: hardware encoder unverified")
+    if data.get("swift_reconnect"):
+        for attempt in attempts:
+            if attempt["status"] == "disconnected" and attempt.get("path_probe", {}).get("decision") not in (
+                    "swift", "trace-ended"):
+                raise ValueError(f"{folder}: missing Swift reconnect decision")
     rates = list(records(folder, attempts, "bitrate.csv"))
     setup = list(records(folder, attempts, "setup.csv"))
-    injections = {"twice": ["conclusion-reply"] * 2, "both-phases": ["induction-reply", "conclusion-reply"],
+    injections = {**SETUP_LOSSES, "twice": ["conclusion-reply"] * 2, "both-phases": ["induction-reply", "conclusion-reply"],
                   "slowstart": ["induction"]}.get(event, [event] if event in FLIGHTS else [])
+    if combined:
+        injections = ["conclusion-reply"]
     if Counter(r["message"] for r in setup if r["drop"] == "injected") != Counter(injections):
         raise ValueError(f"{folder}: wrong setup losses")
     sent = [r for r in setup if r["message"] in ("induction", "conclusion")]
@@ -49,8 +81,17 @@ def score(root, suite, case):
     policy = [p for a in attempts for p in a.get("switcher", {}).get("policies", [])
               if p["cutoff_kbps"] == 800 and p["return_kbps"] == 2000]
     retries = [a["sender_retransmits"] for a in attempts if "sender_retransmits" in a]
+    returns = data.get("receiver_returns", [])
+    probes = [a["path_probe"] for a in attempts if "path_probe" in a]
     return dict(suite=suite, event=event, receiver=receiver, seed=seed, latency=latency, rate=rate, arm=arm,
-                source=data["source_sha256"], recovered=data["recovered"], attempts=len(attempts),
+                source=data["source_sha256"], encoder=encoder, swift=data.get("swift_reconnect", False),
+                receiver_changes=len(data.get("expiry_events", [])),
+                verified_returns=sum(e["av_s"] is not None for e in returns) if returns else None,
+                slowest_return=max((e["delay_s"] for e in returns if e["delay_s"] is not None), default=None),
+                probes=sum(p["probes"] for p in probes),
+                encoded_ts_kbps=round(0.24 * sum(int(r["ts_bytes"]) for r in rates) / len(rates)) if rates else None,
+                drain_releases=sum(a.get("pacing_stats", {}).get("drainReleases", 0) for a in attempts),
+                recovered=data["recovered"], attempts=len(attempts),
                 handshakes=len(sent), first=first, verified=data["verified_s"], gap=data["longest_unverified_s"],
                 post_start=data.get("post_start_unverified_s"), late=max((int(r["late_ms"]) for r in rates), default=None),
                 target=round(statistics.mean(int(r["target_kbps"]) for r in rates)) if rates else None,
@@ -69,9 +110,22 @@ def collect(root):
     batch = json.loads((root / "plan.json").read_text())
     design = validation if batch.get("validation") else plan
     expected = interaction() if batch.get("interaction") else design(batch["suite"])
-    if Counter(map(tuple, batch["cases"])) != Counter(expected):
+    if batch.get("rate_sweep"):
+        expected = rate_cases()
+    if batch.get("combined"):
+        expected = combined_cases()
+    if batch.get("field"):
+        expected = field_cases(batch["suite"])
+    if batch.get("event"):
+        expected = [case for case in expected if case[0] == batch["event"]]
+    if not batch["cases"] or Counter(map(tuple, batch["cases"])) != Counter(expected):
         raise ValueError("Incomplete or duplicated trials")
     rows = [score(root, batch["suite"], case) for case in batch["cases"]]
+    if any(r["swift"] != (batch.get("swift_reconnect", False) and
+                          (batch.get("combined") or r["arm"] in ("probe", "both"))) for r in rows):
+        raise ValueError("Unexpected reconnect supervisor")
+    if any(r["encoder"] != batch.get("video_encoder", "x264") for r in rows):
+        raise ValueError("Unexpected video encoder")
     if len({r["source"] for r in rows}) != 1:
         raise ValueError("Source footage changed within the batch")
     with (root / "trials.csv").open("w", newline="") as file:

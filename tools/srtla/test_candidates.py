@@ -4,6 +4,9 @@ import unittest
 from pathlib import Path
 
 from candidates import arguments, interaction, plan, validation
+from field_cases import SETUP_LOSSES, combined_cases, field_cases, rate_cases, write_profiles
+from radio import read_trace
+from reconnect import receiver_returns
 from score_candidates import collect, score
 
 
@@ -64,3 +67,74 @@ class CandidateTests(unittest.TestCase):
             self.assertIsNone(result["target"])
             self.assertFalse(result["recovered"])
             self.assertEqual(result["gap"], 14)
+            data["attempts"][0]["first_encoded_frame"] = 0
+            data["video_encoder"] = "videotoolbox"
+            (folder / "recovery.json").write_text(json.dumps(data))
+            (attempt / "stream.log").write_text("Encoder: x264")
+            with self.assertRaisesRegex(ValueError, "hardware encoder unverified"):
+                score(root, "handshake", case)
+
+    def test_field_pairs_replay_the_same_trace_and_all_faults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for suite, count in (("handshake", 16), ("group", 18), ("rtt", 36), ("pacing", 36)):
+                cases = list(field_cases(suite))
+                self.assertEqual(len(set(cases)), count)
+                write_profiles(root, cases)
+                for case in cases:
+                    args = arguments(suite, case, root, "test.mkv", "bin")
+                    event = case[0]
+                    if event == "repeat":
+                        self.assertEqual([args[i + 1] for i, key in enumerate(args) if key == "--expire-group"],
+                                         ["3.5", "15.5"])
+                    if suite in ("rtt", "group"):
+                        links = read_trace(Path(args[args.index("--trace") + 1]), int(args[args.index("--seconds") + 1]))
+                        self.assertEqual(list(links), ["wifi", "5g-a", "5g-b"])
+                    if suite == "handshake":
+                        self.assertEqual([args[i + 1] for i, key in enumerate(args) if key == "--drop-setup"],
+                                         SETUP_LOSSES[event])
+                        self.assertEqual(args[args.index("--seconds") + 1], "24")
+
+    def test_combined_sweep_is_a_matched_factorial(self):
+        cases = list(combined_cases())
+        self.assertEqual(len(set(cases)), 24)
+        settings = {}
+        for case in cases:
+            args = arguments("rtt", case, Path("."), "test.mkv", "bin")
+            self.assertIn("--retry-handshake", args)
+            self.assertIn("--recover-group", args)
+            self.assertIn("--smart-reconnect", args)
+            self.assertEqual("--pace-bursts" in args, case[-1].endswith("-paced"))
+            self.assertEqual(args.pop(args.index("--abr") + 1), case[-1].removesuffix("-paced"))
+            args = [arg for arg in args if arg not in ("--keyframe-pacing", "--pace-bursts")]
+            self.assertEqual(settings.setdefault(case[:-1], args), args)
+
+    def test_repeated_restarts_cannot_share_a_single_verified_return(self):
+        events = [dict(fired=1), dict(fired=3)]
+        frames = {f: f / 30 + 2 for f in range(90, 150)}
+        results = receiver_returns(events, [frames], 5)
+        self.assertEqual([r["delay_s"] for r in results], [None, 2])
+        frames.update({f: f / 30 + 2 for f in range(61, 90)})
+        self.assertIsNone(receiver_returns(events, [frames], 5)[0]["av_s"])
+        frames[60] = 4
+        self.assertEqual(receiver_returns(events, [frames], 5)[0]["delay_s"], 3)
+
+    def test_rate_sweep_keeps_all_three_arms_and_the_10_mbps_target(self):
+        cases = list(rate_cases())
+        self.assertEqual(len(set(cases)), 18)
+        for case in cases:
+            args = arguments("pacing", case, Path("."), "test.mkv", "bin")
+            self.assertEqual(args[args.index("--video-kbps") + 1], "10000")
+            self.assertEqual("--pacing-rate" in args, case[-1] != "paced")
+            self.assertEqual("--pacing-hold-ms" in args, case[-1] == "extended")
+            if case[-1] == "extended":
+                self.assertEqual(args[args.index("--pacing-hold-ms") + 1], "500")
+
+    def test_event_subset_cannot_omit_a_pacing_arm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = [case for case in rate_cases() if case[0] == "walk"]
+            manifest = dict(suite="pacing", rate_sweep=True, event="walk", cases=cases[:-1])
+            (root / "plan.json").write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                collect(root)

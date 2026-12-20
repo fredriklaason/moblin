@@ -559,6 +559,29 @@ mean no verified return was observed. Do not rank missing media as
 a zero-second startup. Compare clip and live totals for single-session
 cases only, since the switcher resets on a new session.
 
+### Repeated faults, hardware video and combined runs
+
+[Round 19](ROUND19.md) documents the field profiles and matched comparisons. Pass
+`--field` to a candidate suite to run those cases. Use `--event` to keep all arms
+of one named event. For pacing, `--rate-sweep` compares the 1.5× rate with
+two hold budgets at 1.2×. The RTT suite accepts `--combined` for the
+handshake, group, pacing and controller interaction test.
+
+In the individual harness, repeat `--expire-group SECOND` in increasing
+order to replace the entire receiver several times. A single-link change
+accepts one time. Add `--swift-reconnect` to `--smart-reconnect` to use the
+Swift timer and Network framework prober. Each successful window needs
+a fresh verified second of picture and tone. The report lists each
+`receiver_returns` entry and per-attempt probe decisions.
+
+The live encoder defaults to x264. `--video-encoder videotoolbox` requires
+a verified Mac hardware H.264 session and a full-frame live controller.
+Select a separate native executable with `--encoder-binary`. The paced
+sender accepts `--pacing-rate MULTIPLIER`, `--pacing-hold-ms MS` and
+`--deadline-drain` with `--keyframe-pacing`. Fixed hold cannot exceed
+half the SRT latency. Drain can extend the actual packet age to twice
+the budget plus scheduler delay.
+
 ## Short setup and receiver failure experiments
 
 ```sh

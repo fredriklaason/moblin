@@ -40,7 +40,7 @@ def recover(args, profiles, report, lines, transport):
     delay = 5 if args.retry_delay is None else args.retry_delay
     report.pop("results", None)
     args.pending_drops = list(report.get("drop_setup", []))
-    args.expired_at = None
+    args.expiry_events = []
     args.epoch = time.monotonic()
     report.update(retry_delay=delay, attempts=attempts, epoch=args.epoch)
     while time.monotonic() - args.epoch < args.seconds:
@@ -70,7 +70,8 @@ def recover(args, profiles, report, lines, transport):
         if event["status"] != "disconnected" or event["end_s"] + pause >= args.seconds:
             break
         time.sleep(pause)
-    report.update(pending_drops=args.pending_drops, expired_at=args.expired_at)
+    report.update(pending_drops=args.pending_drops, expiry_events=args.expiry_events,
+                  expired_at=args.expiry_events[0]["fired"] if args.expiry_events else None)
     finish(args, profiles, report, lines)
     return int(not report["recovered"])
 
@@ -155,6 +156,16 @@ def verified_runs(frames, up, until):
 
 def sustained(frames, up, until):
     return next((frames[a] for a, b in verified_runs(frames, up, until) if b - a + 1 >= 30), None)
+
+
+def receiver_returns(events, sessions, seconds):
+    returns = []
+    for index, event in enumerate(events):
+        start = event["fired"]
+        end = events[index + 1]["fired"] if index + 1 < len(events) else seconds
+        back = next((t for frames in sessions if (t := sustained(frames, start, end)) is not None), None)
+        returns.append(dict(start_s=start, av_s=back, delay_s=round(back - start, 3) if back is not None else None))
+    return returns
 
 
 def verified_timeline(sessions, seconds):
@@ -393,12 +404,20 @@ def finish(args, profiles, report, lines):
         lines.append(f"- All uplinks lost at {down} s, restored at {up} s. " +
                      (f"Verified A/V returned after {delay} s." if delay is not None else "No verified return."))
     tail = sustained(sessions[-1], max(0, args.seconds - 2), args.seconds) if sessions else None
-    exercised = not report.get("pending_drops") and (
-        report.get("expire_group") is None or report["expired_at"] is not None)
+    schedule = report.get("expiry_schedule", [])
+    if not schedule and report.get("expire_group") is not None:
+        schedule = [report["expire_group"]]
+    fired = [event["scheduled"] for event in report.get("expiry_events", [])]
+    exercised = not report.get("pending_drops") and schedule == fired
     if not exercised:
         lines.append("- Requested setup loss or group expiry did not occur.")
+    returns = receiver_returns(report.get("expiry_events", []), sessions, args.seconds)
+    report["receiver_returns"] = returns
+    for change in returns:
+        lines.append(f"- Receiver change at {change['start_s']} s. " +
+                     (f"Verified A/V after {change['delay_s']} s." if change["av_s"] is not None else "No verified return."))
     recovered = bool(exercised and attempts and attempts[-1]["status"] == "drained" and tail is not None
-                     and all(e["av_s"] is not None for e in events + changes))
+                     and all(e["av_s"] is not None for e in events + changes + returns))
     report.update(recoveries=events, recovered=recovered)
     policy = "receiver probes" if report.get("smart_reconnect") else f"retry delay {report['retry_delay']} s"
     lines.append(f"- Recovery check {'PASS' if recovered else 'FAIL'}, {policy}")

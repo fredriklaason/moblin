@@ -34,9 +34,9 @@ struct PacingRig {
     let recorder = PacingRecorder()
     let start = ContinuousClock.now + .seconds(1)
 
-    init(pacing: Bool, adaptive: Bool = false) {
+    init(pacing: Bool, adaptive: Bool = false, deadlineDrain: Bool = false) {
         sender = SrtSender(streamId: nil, latency: 1000, experimental: false, keyframePacing: pacing,
-                           paceBursts: adaptive, adaptivePacing: adaptive)
+                           paceBursts: adaptive, adaptivePacing: adaptive, pacingDeadlineDrain: deadlineDrain)
         sender.delegate = recorder
         input(controlPacket([0x8000_0000, 0, 0, 0, 5, 0, 0, 1500, 8192, 0xFFFF_FFFF, 0x1234, 0x5678, 0, 0, 0, 0]))
     }
@@ -71,8 +71,8 @@ struct PacingRig {
     }
 }
 
-private func blockedPacer(keyframe: Bool = true) -> SrtKeyframePacer {
-    var pacer = SrtKeyframePacer(latencyMs: 1000)
+private func blockedPacer(keyframe: Bool = true, deadlineDrain: Bool = false) -> SrtKeyframePacer {
+    var pacer = SrtKeyframePacer(latencyMs: 1000, deadlineDrain: deadlineDrain)
     pacer.enqueued(bytes: 100 * packetBytes, keyframe: keyframe, now: .now)
     pacer.retransmitted(bytes: Int(SrtKeyframePacer.burstBytes))
     return pacer
@@ -94,6 +94,27 @@ struct KeyframeHoldBudgetCase: CustomTestStringConvertible {
 
     var testDescription: String {
         "\(latencyMs) ms latency"
+    }
+}
+
+struct KeyframeHoldOverrideCase: CustomTestStringConvertible {
+    let latencyMs: UInt16
+    let holdBudgetMs: Int
+    let budgetUs: Int64
+
+    var testDescription: String {
+        "\(holdBudgetMs) ms hold at \(latencyMs) ms latency"
+    }
+}
+
+struct DeadlineDrainCase: CustomTestStringConvertible {
+    let name: String
+    let refillMs: Int
+    let ageUs: Int64
+    let released: Bool
+
+    var testDescription: String {
+        name
     }
 }
 
@@ -130,12 +151,54 @@ struct KeyframePacingSuite {
     }
 
     @Test(arguments: [
+        KeyframeHoldOverrideCase(latencyMs: 2000, holdBudgetMs: 500, budgetUs: 500_000),
+        KeyframeHoldOverrideCase(latencyMs: 1000, holdBudgetMs: 800, budgetUs: 500_000),
+        KeyframeHoldOverrideCase(latencyMs: 1000, holdBudgetMs: -5, budgetUs: 0),
+    ])
+    func holdBudgetOverrideKeepsHalfTheLatency(testCase: KeyframeHoldOverrideCase) {
+        let pacer = SrtKeyframePacer(latencyMs: testCase.latencyMs, holdBudgetMs: testCase.holdBudgetMs)
+        #expect(pacer.holdBudgetUs == testCase.budgetUs)
+    }
+
+    @Test(arguments: [
+        DeadlineDrainCase(name: "overdue packet waits for drain tokens", refillMs: 0, ageUs: 200_000,
+                          released: false),
+        DeadlineDrainCase(name: "drain tokens release overdue packet", refillMs: 4, ageUs: 200_000,
+                          released: true),
+        DeadlineDrainCase(name: "twice the budget releases at once", refillMs: 0, ageUs: 400_000,
+                          released: true),
+    ])
+    func deadlineDrainPacesOverduePackets(testCase: DeadlineDrainCase) {
+        var pacer = blockedPacer(deadlineDrain: true)
+        let start = ContinuousClock.now
+        pacer.refill(now: start, headAgeUs: testCase.ageUs)
+        pacer.retransmitted(bytes: Int(SrtKeyframePacer.burstBytes))
+        pacer.refill(now: start + .milliseconds(testCase.refillMs), headAgeUs: testCase.ageUs)
+        pacer.retransmitted(bytes: Int(SrtKeyframePacer.burstBytes))
+        #expect(pacer.mayRelease(bytes: packetBytes, ageUs: testCase.ageUs, sequenceNumber: 1,
+                                 queued: 10) == testCase.released)
+    }
+
+    @Test(arguments: [
         KeyframeOfferedRateCase(name: "low bitrate keeps floor", bytesPerSecond: 500_000, rateBps: 10_000_000),
         KeyframeOfferedRateCase(name: "high bitrate stays ahead", bytesPerSecond: 2_500_000,
                                 rateBps: 30_000_000),
     ])
     func rateStaysAheadOfOfferedLoad(testCase: KeyframeOfferedRateCase) {
         var pacer = SrtKeyframePacer(latencyMs: 1000)
+        let start = ContinuousClock.now
+        pacer.enqueued(bytes: testCase.bytesPerSecond / 2, keyframe: false, now: start)
+        pacer.enqueued(bytes: testCase.bytesPerSecond / 2, keyframe: false, now: start + .seconds(1))
+        #expect(pacer.rateBps == testCase.rateBps)
+    }
+
+    @Test(arguments: [
+        KeyframeOfferedRateCase(name: "multiplier keeps floor", bytesPerSecond: 500_000, rateBps: 10_000_000),
+        KeyframeOfferedRateCase(name: "multiplier scales offered load", bytesPerSecond: 2_500_000,
+                                rateBps: 24_000_000),
+    ])
+    func rateMultiplierReplacesDefault(testCase: KeyframeOfferedRateCase) {
+        var pacer = SrtKeyframePacer(latencyMs: 1000, rateMultiplier: 1.2)
         let start = ContinuousClock.now
         pacer.enqueued(bytes: testCase.bytesPerSecond / 2, keyframe: false, now: start)
         pacer.enqueued(bytes: testCase.bytesPerSecond / 2, keyframe: false, now: start + .seconds(1))
@@ -222,6 +285,17 @@ struct KeyframePacingSuite {
         rig.tick(throughMs: 800)
         #expect(rig.recorder.data.count == 400)
         #expect(rig.sender.pacingStats["deadlineReleases", default: 0] > 0)
+    }
+
+    @Test
+    func oversizedBurstDrainsAfterHoldBudget() {
+        let rig = PacingRig(pacing: true, deadlineDrain: true)
+        rig.enqueue(count: 400, keyframe: true)
+        rig.tick(throughMs: 800)
+        #expect(rig.recorder.data.count == 400)
+        #expect(rig.sender.pacingStats["deadlineReleases"] == 0)
+        #expect(rig.sender.pacingStats["drainReleases", default: 0] > 0)
+        #expect(rig.sender.pacingStats["maxDelayMs", default: .max] < 400)
     }
 
     @Test

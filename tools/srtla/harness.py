@@ -29,6 +29,7 @@ from quality import compare, availability, measure_tone
 from record import Recorder
 from rebind import Rebinder, parse as rebind_events, unavailable
 from reconnect import Disconnect, recover
+from swift_reconnect import supervisor
 from setup_events import FLIGHTS, SetupEvents, wait_for_path
 
 HERE = Path(__file__).resolve().parent
@@ -189,15 +190,19 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
         if not ready.select(8):
             raise TimeoutError("SRTLA listener startup timed out")
         port = int(proc.stdout.readline())
-        standby = retired = split = None
+        standbys = deque()
+        retired = set()
+        split = None
         split_socket = links[names.index(args.expire_link)] if args.expire_link else None
         setup = None
         if args.reconnect:
             setup = SetupEvents(stack.enter_context((folder / "setup.csv").open("w", newline="")), args.pending_drops)
         if args.receiver.startswith("belabox"):
             server = (HOST, belabox(stack, port, folder / "belabox.log"))
-            if args.expire_group is not None and args.attempt_start <= args.expire_group:
-                standby = (HOST, belabox(stack, port, folder / "standby.log"))
+            for index, second in enumerate(args.expiries):
+                if args.attempt_start <= second:
+                    log = "standby.log" if not index else f"standby-{index + 1}.log"
+                    standbys.append((second, (HOST, belabox(stack, port, folder / log))))
             proc.stdin.write(b"ready\n")
             proc.stdin.flush()
         else:
@@ -216,6 +221,7 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
         due = []
         serial = 0
         start = getattr(args, "epoch", None)
+        connected = False
         sequence = None
         deadline = time.monotonic() + args.seconds + args.latency / 1000 + 12
         if args.reconnect:
@@ -226,20 +232,24 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
             if now > deadline:
                 write_timeline(folder, names, timeline, None)
                 raise TimeoutError("Timed out waiting for delivered media")
-            if standby and now - start >= args.expire_group:
+            if standbys and now - start >= standbys[0][0]:
+                scheduled, standby = standbys.popleft()
                 if args.expire_link:
-                    split, standby = standby, None
+                    split = standby
                 else:
-                    retired, server, standby = server, standby, None
+                    retired.add(server)
+                    server = standby
                     if rebinder:
                         rebinder.change_server(server)
                 if setup.registered and (not args.expire_link or args.expire_link in setup.registered):
-                    args.expired_at = round(now - start, 4)
+                    args.expiry_events.append(dict(scheduled=scheduled, fired=round(now - start, 4),
+                                                   attempt=folder.name))
+                    setup.registered.clear()
             if rebinder:
                 rebinder.tick(start)
             while due and due[0][0] <= now:
                 _, _, sock, packet, dest, link, tail, enqueued = heapq.heappop(due)
-                if dest == retired:
+                if dest in retired:
                     dest = server
                 if split and dest == server and sock is split_socket:
                     sock.sendto(packet, split)
@@ -279,8 +289,9 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                         error = Disconnect(reason)
                         if args.smart_reconnect:
                             error.at = time.monotonic() - start
-                            budget = min(5, args.seconds - error.at)
-                            error.path = wait_for_path(server, names, paths, start, budget)
+                            wait = args.supervisor.wait if args.swift_reconnect else wait_for_path
+                            budget = min(5.5 if args.swift_reconnect else 5, args.seconds - error.at)
+                            error.path = wait(server, names, paths, start, budget)
                         raise error
                     result = json.loads(output)
                     stats = []
@@ -312,7 +323,7 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                         continue
                     if addr == split:
                         addr = server
-                if addr == retired:
+                if addr in retired:
                     continue
                 upstream = addr != server
                 if upstream:
@@ -327,6 +338,9 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                 else:
                     data = payload and not (len(packet) == 204 and packet[16:20] == b"\x47\x1f\xff\x10")
                 now = time.monotonic()
+                if data and args.swift_reconnect and not connected:
+                    args.supervisor.send(b"connected")
+                    connected = True
                 if data and start is None:
                     start = now
                 t = now - start if start else 0
@@ -422,6 +436,9 @@ def transport(args, scenario, profiles, counts, folder):
         env["HARNESS_KEYFRAME_PACING"] = str(int(args.keyframe_pacing))
         env["HARNESS_PACE_BURSTS"] = str(int(args.pace_bursts))
         env["HARNESS_HYBRID_PACING"] = str(int(args.hybrid_pacing))
+        env["HARNESS_PACING_RATE"] = str(args.pacing_rate or "")
+        env["HARNESS_PACING_HOLD_MS"] = str(args.pacing_hold_ms or "")
+        env["HARNESS_DEADLINE_DRAIN"] = str(int(args.deadline_drain))
         env["HARNESS_SMOOTH_DEADLINES"] = str(int(args.smooth_deadlines))
         env["HARNESS_CAPACITY_PROBE"] = str(int(args.capacity_probe))
         env["HARNESS_FAST_RELEASE"] = str(int(args.fast_release))
@@ -450,7 +467,8 @@ def transport(args, scenario, profiles, counts, folder):
         if args.abr:
             env["HARNESS_ENCODER_LIMIT"] = ",".join(map(str, args.encoder_limit or []))
             env.update(HARNESS_ABR=args.abr, HARNESS_KBPS=str(args.video_kbps), HARNESS_SECONDS=str(args.seconds),
-                       HARNESS_ENCODER=str(HERE / ".build/encode"))
+                       HARNESS_VIDEO_ENCODER=args.video_encoder,
+                       HARNESS_ENCODER=str(args.encoder_binary.resolve()))
         if args.receiver.endswith("patched"):
             env["HARNESS_PATCHED"] = str(HERE / ".build/peers/patched")
         with (folder / "stream.log").open("w") as log, subprocess.Popen(
@@ -574,6 +592,9 @@ def main():
     parser.add_argument("--keyframe-pacing", action="store_true", help="Spread keyframe bursts across sender ticks")
     parser.add_argument("--pace-bursts", action="store_true", help="Extend keyframe pacing to queues of 64 kB or more")
     parser.add_argument("--hybrid-pacing", action="store_true", help="Enable adaptive pacing only during congestion")
+    parser.add_argument("--pacing-rate", type=float)
+    parser.add_argument("--pacing-hold-ms", type=int)
+    parser.add_argument("--deadline-drain", action="store_true")
     parser.add_argument("--smooth-deadlines", action="store_true", help="Start draining bursts before their pacing deadline")
     parser.add_argument("--capacity-probe", action="store_true", help="Probe for recovered capacity during bitrate restoration")
     parser.add_argument("--fast-release", action="store_true", help="Lift the emergency cap faster after confirmed delivery")
@@ -606,8 +627,9 @@ def main():
     parser.add_argument("--retry-handshake", action="store_true")
     parser.add_argument("--recover-group", action="store_true")
     parser.add_argument("--drop-setup", choices=FLIGHTS, action="append", default=[])
-    parser.add_argument("--expire-group", type=float, metavar="SECOND")
+    parser.add_argument("--expire-group", dest="expiries", type=float, action="append", default=[], metavar="SECOND")
     parser.add_argument("--expire-link", metavar="LINK")
+    parser.add_argument("--swift-reconnect", action="store_true")
     parser.add_argument("--smart-reconnect", action="store_true")
     registration.add_argument("--refresh-registration", action="store_true", help="Probe silent paths with a rate-limited SRTLA registration")
     parser.add_argument("--reconnect", action="store_true", help="Retry disconnected live sessions on the original trace clock")
@@ -617,6 +639,8 @@ def main():
     parser.add_argument("--links", type=int, choices=[2, 3], default=3)
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--packets", action="store_true", help="Log send attempts, received NAK ranges and missing message ranges")
+    parser.add_argument("--video-encoder", choices=("x264", "videotoolbox"), default="x264")
+    parser.add_argument("--encoder-binary", type=Path, default=HERE / ".build/encode")
     parser.add_argument("--abr", choices=ABR_MODES)
     parser.add_argument("--receiver", choices=["stock", "patched", "belabox", "belabox-patched"], default="stock")
     parser.add_argument("--video", type=Path, help="Local video for a frame-paced route")
@@ -637,6 +661,13 @@ def main():
         parser.error("--media-recovery requires --recovery-keyframes")
     if args.hybrid_pacing and not args.adaptive_pacing:
         parser.error("--hybrid-pacing requires --adaptive-pacing")
+    if args.pacing_hold_ms is not None and not 1 <= args.pacing_hold_ms <= args.latency / 2:
+        parser.error("--pacing-hold-ms must be positive and at most half the SRT latency")
+    if args.pacing_rate is not None and not 1 <= args.pacing_rate <= 4:
+        parser.error("--pacing-rate requires a multiplier between 1 and 4")
+    if (args.pacing_rate or args.pacing_hold_ms or args.deadline_drain) and (
+            not args.keyframe_pacing or args.adaptive_pacing or args.smooth_deadlines):
+        parser.error("Fixed hold and deadline drain need keyframe pacing without adaptive or smooth deadlines")
     if args.smooth_deadlines and not args.keyframe_pacing:
         parser.error("--smooth-deadlines requires --keyframe-pacing")
     if args.capacity_probe and not args.restore_peak:
@@ -676,13 +707,20 @@ def main():
         parser.error("Keyframe options require a live --abr encoder")
     if args.recover_group and not (args.refresh_registration or args.rapid_registration):
         args.adaptive_registration = True
+    args.expire_group = args.expiries[0] if args.expiries else None
+    if args.expire_link and len(args.expiries) > 1:
+        parser.error("--expire-link supports a single receiver change")
     if (args.smart_reconnect or args.expire_group is not None) and not (
             args.reconnect and args.receiver.startswith("belabox")):
         parser.error("--smart-reconnect and --expire-group need --reconnect and a BELABOX receiver")
     if args.expire_link is not None and (args.expire_group is None or args.rebind):
         parser.error("--expire-link requires --expire-group without --rebind")
+    if args.video_encoder != "x264" and (not args.abr or args.abr in ("ladder", "survival")):
+        parser.error("--video-encoder videotoolbox needs a full-frame --abr")
     if args.drop_setup and not args.reconnect:
         parser.error("--drop-setup needs --reconnect")
+    if args.swift_reconnect and not args.smart_reconnect:
+        parser.error("--swift-reconnect requires --smart-reconnect")
     if args.smart_reconnect and args.retry_delay is not None:
         parser.error("Choose --smart-reconnect or --retry-delay")
     if args.retry_delay is not None and (not args.reconnect or not 0 <= args.retry_delay <= 60):
@@ -718,8 +756,8 @@ def main():
         if not args.abr or args.abr in ("ladder", "survival") or not 0 <= first < end <= args.seconds * 30 or not 500 <= rate <= args.video_kbps:
             parser.error("--encoder-limit needs full-frame --abr, a valid interval and 500 kbps through the target")
         args.encoder_limit = [first, end, rate]
-    if args.expire_group is not None and not 0 < args.expire_group < args.seconds:
-        parser.error("--expire-group must be inside the trace")
+    if any(not 0 < t < args.seconds for t in args.expiries) or args.expiries != sorted(set(args.expiries)):
+        parser.error("--expire-group times must increase strictly inside the trace")
     if not 500 <= args.video_kbps <= 15000 or (not paced and args.video_kbps != 3200):
         parser.error("--video-kbps needs an IRL route and a rate between 500 and 15000")
     scenarios = ROUTES if args.irl else SCENARIOS
@@ -788,7 +826,8 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(hybrid_pacing=args.hybrid_pacing, smooth_deadlines=args.smooth_deadlines,
+    report = dict(pacing_rate=args.pacing_rate, pacing_hold_ms=args.pacing_hold_ms, deadline_drain=args.deadline_drain,
+                  video_encoder=args.video_encoder, hybrid_pacing=args.hybrid_pacing, smooth_deadlines=args.smooth_deadlines,
                   capacity_probe=args.capacity_probe, fast_release=args.fast_release, restore_peak=args.restore_peak, adaptive_pacing=args.adaptive_pacing,
                   delivery_aware=args.delivery_aware, delivery_log=args.delivery_log,
                   keyframe_pacing=args.keyframe_pacing, pace_bursts=args.pace_bursts, emergency_cut=args.emergency_cut,
@@ -802,8 +841,8 @@ def main():
                   keyframe_seconds=args.keyframe_seconds, resume_repair=args.resume_repair,
                   rapid_registration=args.rapid_registration,
                   retry_handshake=args.retry_handshake, adaptive_registration=args.adaptive_registration,
-                  recover_group=args.recover_group, smart_reconnect=args.smart_reconnect,
-                  expire_group=args.expire_group, expire_link=args.expire_link, drop_setup=args.drop_setup,
+                  recover_group=args.recover_group, smart_reconnect=args.smart_reconnect, swift_reconnect=args.swift_reconnect,
+                  expire_group=args.expire_group, expiry_schedule=args.expiries, expire_link=args.expire_link, drop_setup=args.drop_setup,
                   refresh_registration=args.refresh_registration, abr=args.abr, receiver=args.receiver, seconds=args.seconds, latency_ms=args.latency, seed=args.seed, mode=args.mode,
                   source_sha256=digest.hexdigest(), video_kbps=args.video_kbps, frame_paced=paced,
                   transport_modified=bool(subprocess.check_output(
@@ -840,7 +879,11 @@ def main():
             if trace.resolve() != copy.resolve():
                 shutil.copyfile(trace, copy)
         if args.reconnect:
-            return recover(args, profiles[scenario], report, lines, transport)
+            with ExitStack() as stack:
+                if args.swift_reconnect:
+                    binary = args.reuse_build or HERE / ".build/release/Harness"
+                    args.supervisor = stack.enter_context(supervisor(binary, args.out / "supervisor.log"))
+                return recover(args, profiles[scenario], report, lines, transport)
         try:
             result = run(args, scenario, profiles.get(scenario, {}), counts)
             drops = sum(link["lost"] + link["blackout"] + link["overflow"] + link["mtu"] for link in result["links"])
