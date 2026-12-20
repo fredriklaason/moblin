@@ -1,0 +1,132 @@
+import Foundation
+import Network
+
+final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
+    private let sender: SrtSender
+    private let implementation: SettingsStreamSrtlaImplementation
+    private let workload: Workload
+    private let live: Live?
+    private var times: [Int]
+    private var ended = false
+    private var relays: [UUID: NWEndpoint] = [:]
+    private var restarts: [UInt16: Int] = [:]
+    private var initialSequence: Int?
+    private var enqueued: [UInt64] = []
+    private var drainAt = 0
+    private var start = DispatchTime.now()
+    private var next = 0
+    private let timer = SimpleTimer(queue: srtlaClientQueue)
+    private lazy var client = SrtlaClient(
+        delegate: self, passThrough: false, mpegtsPacketsPerPacket: 7, packetPadding: false,
+        networkInterfaceNames: [], connectionPriorities: .init(), srtImplementation: .moblin,
+        srtlaImplementation: implementation
+    )
+
+    init(workload: Workload, live: Live?, latency: UInt16, experimental: Bool) {
+        self.workload = workload
+        self.live = live
+        times = workload.times
+        implementation = experimental ? .experimental : .classic
+        sender = SrtSender(streamId: nil, latency: latency, experimental: false)
+        sender.delegate = self
+    }
+
+    func run(ports: [UInt16]) {
+        client.start(uri: "srtla://127.0.0.1:\(ports[0])", timeout: 5, dnsLookupStrategy: .system)
+        for port in ports {
+            let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .init(rawValue: port)!)
+            let id = UUID()
+            relays[id] = endpoint
+            client.addMoblink(endpoint: endpoint, id: id, name: "Link \(port)")
+        }
+    }
+
+    func srtlaReady(port _: UInt16) { sender.start() }
+    func srtlaReceivedPacket(packet: Data) { sender.input(packet: packet) }
+    func srtSenderOutput(packet: Data) {
+        if initialSequence == nil, !isSrtDataPacket(packet: packet), getSrtControlPacketType(packet: packet) == 0 {
+            initialSequence = Int(packet.getUInt32Be(offset: 24))
+        }
+        client.handleLocalPacket(packet: packet)
+    }
+
+    func delivery(sequence: Int) throws -> (Int, UInt64, Int) {
+        try srtlaClientQueue.sync {
+            guard let initialSequence else { throw "Missing SRT handshake" }
+            let index = sequence - initialSequence
+            guard index >= 0 else { throw "Invalid sequence number" }
+            if index >= times.count, ended { return (index, 0, 0) }
+            guard index < enqueued.count else { throw "Unsent sequence number" }
+            return (index, enqueued[index], times[index])
+        }
+    }
+
+    func restartCounts(ports: [UInt16]) -> [Int] {
+        srtlaClientQueue.sync { ports.map { restarts[$0, default: 0] } }
+    }
+    func moblinkStreamerDestinationAddress(address _: String, port _: UInt16) {}
+    func moblinkStreamerRestartTunnel(relayId: UUID) {
+        guard let endpoint = relays[relayId], case let .hostPort(_, port) = endpoint else { return }
+        restarts[port.rawValue, default: 0] += 1
+        logger.info("Restarting relay \(port)")
+        client.removeMoblink(endpoint: endpoint)
+        client.addMoblink(endpoint: endpoint, id: relayId, name: "Link \(port)")
+    }
+    func srtSenderDisconnected() { srtlaError(message: "SRT disconnected") }
+    func srtlaError(message: String) {
+        logger.info(message)
+        exit(2)
+    }
+
+    func srtSenderConnected() {
+        start = .now()
+        live?.start(client: client, stream: self)
+        timer.startPeriodic(interval: 0.004) { self.tick() }
+    }
+
+    func sourceTimes() -> [Int] { srtlaClientQueue.sync { times } }
+
+    func frame(_ bytes: Data, us: Int) {
+        let now = ContinuousClock.now
+        bytes.withUnsafeBytes { buffer in
+            for offset in stride(from: 0, to: buffer.count, by: 1316) {
+                let part = UnsafeRawBufferPointer(rebasing: buffer[offset ..< min(offset + 1316, buffer.count)])
+                times.append(us)
+                enqueued.append(DispatchTime.now().uptimeNanoseconds)
+                sender.enqueue(packet: sender.newDataPacket(payload: part), now: now)
+            }
+        }
+        sender.send(now: now)
+    }
+
+    func endFrames() { ended = true }
+
+    private func tick() {
+        let now = ContinuousClock.now
+        let ns = DispatchTime.now().uptimeNanoseconds
+        let elapsed = Int((ns - start.uptimeNanoseconds) / 1000)
+        while next < workload.times.count, workload.times[next] <= elapsed {
+            var data = Data()
+            if !workload.paced {
+                data = Data(count: 188)
+                data.setUInt32Be(value: 0x471F_FF10)
+                data.setUInt32Be(value: UInt32(next), offset: 4)
+                data.setInt64Be(value: Int64(ns), offset: 8)
+            }
+            data.append(workload.payload(next))
+            enqueued.append(ns)
+            data.withUnsafeBytes { sender.enqueue(packet: sender.newDataPacket(payload: $0), now: now) }
+            next += 1
+        }
+        if live == nil, next == workload.times.count { ended = true }
+        if ended, elapsed >= drainAt {
+            drainAt = elapsed + 4000
+            var data = Data(count: 188)
+            data.setUInt32Be(value: 0x471F_FF10)
+            data.withUnsafeBytes { sender.enqueue(packet: sender.newDataPacket(payload: $0), now: now) }
+        }
+        sender.send(now: now)
+    }
+
+    func stats() -> SrtPerformanceData { sender.getPerformanceData()! }
+}

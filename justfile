@@ -47,6 +47,9 @@ spell-check:
 test *args:
     python -m tests.test {{args}}
 
+test-srtla *args:
+    ./tools/srtla/harness.py {{args}}
+
 test-stability *args:
     python -m tests.stability {{args}}
 

@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+import argparse
+import bisect
+import csv
+import hashlib
+import heapq
+import json
+import os
+import signal
+import random
+import selectors
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from contextlib import ExitStack
+from pathlib import Path
+
+from field import credits
+from radio import Direction, read_trace, roam
+from quality import compare, availability
+from record import Recorder
+
+HERE = Path(__file__).resolve().parent
+HOST = "127.0.0.1"
+SCENARIOS = ("clean", "loss", "handoff", "chaos")
+ROUTES = ("walk", "commute", "crowd")
+
+
+def fixture(path, seconds, paced, bitrate, video):
+    picture = (["-stream_loop", "-1", "-i", video.resolve()] if video else
+               ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30"])
+    if path.suffix == ".mkv":
+        subprocess.run(["ffmpeg", "-v", "error", "-y", *picture,
+                        "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", str(seconds),
+                        "-map", "0:v:0", "-map", "1:a:0", "-vf", "fps=30,scale=-2:720,format=yuv420p",
+                        "-c:v", "libx264", "-threads:v", "2", "-preset", "ultrafast", "-qp", "0", "-bf", "0", "-fflags", "+bitexact",
+                        "-c:a", "aac", "-b:a", "128k", path], check=True)
+        return
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y", *picture,
+        "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000", "-t", str(seconds),
+        "-map", "0:v:0", "-map", "1:a:0",
+        *(["-vf", "fps=30,scale=-2:720,format=yuv420p"] if video else []),
+        "-c:v", "libx264", "-threads:v", "1", "-preset", "veryfast", "-b:v", f"{bitrate}k",
+        "-maxrate", f"{int(bitrate * 1.1) if paced else 3500}k", "-bufsize", f"{bitrate // 2 if paced else 1500}k", "-g", "30", "-c:a", "aac", "-b:a", "128k",
+        *(["-bf", "0"] if paced else ["-muxrate", "4512000"]), "-f", "mpegts", path,
+    ], check=True)
+
+
+def faults(scenario, seconds, seed):
+    if scenario == "handoff":
+        return [(seconds / 3, seconds / 3 + min(2, seconds / 3), 0)]
+    if scenario != "chaos":
+        return []
+    rng = random.Random(seed)
+    windows = []
+    t = 1.0
+    while t < seconds - 1:
+        end = min(t + rng.uniform(0.35, 1.25), seconds - 0.5)
+        windows.append((t, end, len(windows) % 2))
+        t = end + rng.uniform(0.5, 1.25)
+    return windows
+
+
+def schedule(source, path):
+    probe = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,dts_time",
+        "-of", "json", source,
+    ])
+    packets = json.loads(probe)["packets"]
+    first = float(packets[0]["dts_time"])
+    frames = []
+    tail, count = 0, 0
+    for i, packet in enumerate(packets):
+        start = frames[-1]["end"] if frames else 0
+        end = int(packets[i + 1]["pos"]) if i + 1 < len(packets) else source.stat().st_size
+        us = round((float(packet["dts_time"]) - first) * 1e6)
+        frames.append(dict(us=us, end=end))
+        if us < (len(packets) / 30 - 0.5) * 1e6:
+            tail += (end - start + 1315) // 1316
+        count += (end - start + 1315) // 1316
+    path.write_text(json.dumps(frames))
+    return count, tail
+
+
+def playback(path):
+    command = ["ffprobe", "-v", "quiet", "-show_frames", "-show_entries",
+               "frame=media_type,best_effort_timestamp_time,nb_samples", "-of", "compact=p=0", path]
+    ends = {}
+    gaps = {"video": 0.0, "audio": 0.0}
+    frames = {"video": 0, "audio": 0}
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            fields = dict(item.split("=", 1) for item in line.strip().split("|") if "=" in item)
+            kind = fields.get("media_type")
+            pts = fields.get("best_effort_timestamp_time", "N/A")
+            if kind not in gaps or pts == "N/A":
+                continue
+            start = float(pts)
+            gaps[kind] = max(gaps[kind], start - ends.get(kind, start))
+            frames[kind] += 1
+            ends[kind] = start + (1 / 30 if kind == "video" else int(fields["nb_samples"]) / 48000)
+    return {kind: dict(frames=frames[kind], max_missing_ms=round(gaps[kind] * 1000, 2)) for kind in gaps}
+
+
+def recoveries(profiles):
+    events = []
+    for name, samples in profiles.items():
+        down = None
+        for sample in samples:
+            if not sample.up_mbps and down is None:
+                down = sample.second
+            elif sample.up_mbps and down is not None:
+                events.append(dict(link=name, down=down, up=sample.second, resumed_ms=None))
+                down = None
+    return events
+
+
+def counters():
+    return dict(data=0, forwarded=0, lost=0, blackout=0, overflow=0, tail=0, retransmits=0,
+                control_drops=0, reverse_drops=0, max_queue_ms=0, bytes_forwarded=0)
+
+
+def belabox(stack, proc, port, folder):
+    with socket.socket(type=socket.SOCK_DGRAM) as reservation:
+        reservation.bind((HOST, 0))
+        local = reservation.getsockname()[1]
+    log = stack.enter_context((folder / "belabox.log").open("w"))
+    peer = stack.enter_context(subprocess.Popen(
+        [HERE / ".build/peers/belabox", str(local), HOST, str(port)], stderr=log, stdout=log))
+    stack.callback(peer.terminate)
+    deadline = time.monotonic() + 4
+    while "srtla_rec is now running" not in (folder / "belabox.log").read_text():
+        if peer.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError("BELABOX failed to bind, see belabox.log")
+        time.sleep(0.01)
+    proc.stdin.write(b"ready\n")
+    proc.stdin.flush()
+    return local
+
+
+def relay(proc, links, args, scenario, profiles, counts, folder, stack):
+    names = list(profiles) or ["a", "b"]
+    paths = [{up: Direction(samples, up, f"{args.seed}/{name}/{up}") for up in (True, False)}
+             for name, samples in profiles.items()]
+    events = recoveries(profiles)
+    recorder = Recorder(names) if args.record else None
+    timeline = defaultdict(counters)
+    with selectors.DefaultSelector() as ready:
+        ready.register(proc.stdout, selectors.EVENT_READ, None)
+        if not ready.select(8):
+            raise TimeoutError("SRTLA listener startup timed out")
+        port = int(proc.stdout.readline())
+        server = (HOST, belabox(stack, proc, port, folder) if args.receiver.startswith("belabox") else port)
+        for i, link in enumerate(links):
+            ready.register(link, selectors.EVENT_READ, i)
+        peers = [None] * len(links)
+        rng = random.Random(args.seed)
+        windows = faults(scenario, args.seconds, args.seed)
+        due = []
+        serial = 0
+        start = None
+        sequence = None
+        deadline = time.monotonic() + args.seconds + args.latency / 1000 + 12
+        ends = [window[1] for window in windows]
+        while True:
+            now = time.monotonic()
+            if now > deadline:
+                write_timeline(folder, names, timeline, None)
+                raise TimeoutError("Timed out waiting for delivered media")
+            while due and due[0][0] <= now:
+                _, _, sock, packet, dest, link, tail, enqueued = heapq.heappop(due)
+                sock.sendto(packet, dest)
+                if recorder and dest != server:
+                    recorder.observe(now, names[links.index(sock)], False, packet, len(packet) + 28)
+                if link is not None:
+                    row = timeline[int(now - start), link]
+                    for event in events:
+                        if event["link"] == names[link] and event["resumed_ms"] is None and enqueued >= event["up"]:
+                            event["resumed_ms"] = round((now - start - event["up"]) * 1000, 1)
+                    row["forwarded"] += 1
+                    row["bytes_forwarded"] += len(packet) + 28
+                    row["tail"] += int(tail)
+            wait = min(0.05, max(0, due[0][0] - now)) if due else 0.05
+            for key, _ in ready.select(wait):
+                if key.data is None:
+                    output = proc.stdout.readline()
+                    if not output:
+                        write_timeline(folder, names, timeline, None)
+                        raise RuntimeError("Transport ended before media drained")
+                    result = json.loads(output)
+                    stats = []
+                    for i, name in enumerate(names):
+                        rows = [r for (second, index), r in timeline.items() if index == i]
+                        totals = {k: sum(row[k] for row in rows) for k in counters()}
+                        totals["max_queue_ms"] = max((r["max_queue_ms"] for r in rows), default=0)
+                        stats.append(dict(name=name, restarts=result["relay_restarts"][i], **totals))
+                    result.update(links=stats, outages=windows, recoveries=events, retransmits=sum(x["retransmits"] for x in stats))
+                    if recorder:
+                        budgets = {name: (samples[0].up_mbps, samples[0].down_mbps, samples[0].queue_kb)
+                                   for name, samples in profiles.items()}
+                        recorder.export(folder, budgets, args.seconds)
+                    write_timeline(folder, names, timeline, result)
+                    return result
+                i = key.data
+                sock = key.fileobj
+                packet, addr = sock.recvfrom(2048)
+                upstream = addr != server
+                if upstream:
+                    peers[i] = addr
+                    if packet[:2] == b"\x80\x00":
+                        sequence = int.from_bytes(packet[24:28], "big")
+                dest = server if upstream else peers[i]
+                payload = upstream and packet[0] < 128
+                index = int.from_bytes(packet[:4], "big") - sequence if payload else None
+                if counts:
+                    data = payload and 0 <= index < counts[0]
+                else:
+                    data = payload and not (len(packet) == 204 and packet[16:20] == b"\x47\x1f\xff\x10")
+                now = time.monotonic()
+                if data and start is None:
+                    start = now
+                t = now - start if start else 0
+                if recorder and upstream:
+                    recorder.observe(now, names[i], True, packet, len(packet) + 28)
+                row = timeline[int(t), i]
+                if data:
+                    row["data"] += 1
+                    row["retransmits"] += int(bool(packet[4] & 4))
+                j = bisect.bisect_right(ends, t)
+                reason = None
+                delay = 0.01
+                if paths:
+                    if start is None:
+                        delay = paths[i][upstream].samples[0].rtt_ms / 2000
+                    else:
+                        reason, delay, queue = paths[i][upstream].send(t, len(packet) + 28)
+                        if data:
+                            row["max_queue_ms"] = max(row["max_queue_ms"], round(queue * 1000, 2))
+                elif j < len(windows) and t >= windows[j][0] and i == windows[j][2]:
+                    reason = "blackout"
+                elif scenario in ("loss", "chaos"):
+                    delay = (0.012, 0.035)[i] + rng.uniform(0, 0.012)
+                    if data and 0.5 < t < args.seconds - 0.5 and rng.random() < 0.025:
+                        reason = "lost"
+                if reason:
+                    if data:
+                        row[reason] += 1
+                    elif not payload:
+                        row["control_drops" if upstream else "reverse_drops"] += 1
+                    continue
+                serial += 1
+                heapq.heappush(due, (now + delay, serial, sock, packet, dest,
+                                     i if data else None, data and (index >= counts[1] if counts else t >= args.seconds - 0.5), t))
+
+
+def write_timeline(folder, names, timeline, result):
+    with (folder / "timeline.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["second", "link", *counters()])
+        duration = len(result["source_per_second"]) if result else 0
+        for second in range(max(max((t for t, _ in timeline), default=0) + 1, duration)):
+            for i, name in enumerate(names):
+                writer.writerow([second, name, *timeline[second, i].values()])
+    if not result:
+        return
+    with (folder / "delivery.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(["source_second", "sent", "received", "missing", "max_gap_ms"])
+        for t, sent in enumerate(result["source_per_second"]):
+            delivered = result["delivered_per_second"][t]
+            writer.writerow([t, sent, delivered, sent - delivered, round(result["gap_ms_per_second"][t], 2)])
+
+
+def run(args, scenario, profiles, counts):
+    folder = args.out / scenario
+    folder.mkdir(exist_ok=True)
+    source = args.out / ("reference.mkv" if args.abr else "source.ts")
+    output = folder / "received.ts"
+    for artifact in ("quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
+        (folder / artifact).unlink(missing_ok=True)
+    with ExitStack() as stack:
+        links = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(len(profiles) or 2)]
+        for link in links:
+            link.bind((HOST, 0))
+        command = [HERE / ".build/release/Harness", source, output, str(args.latency), args.mode,
+                   "live" if args.abr else args.out / "frames.json" if profiles else "-",
+                   *(str(link.getsockname()[1]) for link in links)]
+        env = dict(os.environ, HARNESS_BELABOX=str(int(args.receiver.startswith("belabox"))))
+        if args.abr:
+            env.update(HARNESS_ABR=args.abr, HARNESS_KBPS=str(args.video_kbps), HARNESS_SECONDS=str(args.seconds),
+                       HARNESS_ENCODER=str(HERE / ".build/encode"))
+        if args.receiver.endswith("patched"):
+            env["HARNESS_PATCHED"] = str(HERE / ".build/peers/patched")
+        with (folder / "stream.log").open("w") as log, subprocess.Popen(
+            command, stdout=subprocess.PIPE, stdin=subprocess.PIPE, stderr=log, env=env, start_new_session=True
+        ) as proc:
+            try:
+                result = relay(proc, links, args, scenario, profiles, counts, folder, stack)
+                if proc.wait(timeout=4):
+                    raise RuntimeError("Transport failed")
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    links = result["links"]
+    checks = dict(complete=result["sent"] == result["received"], identical=result["identical"],
+                  continuous=result["max_gap_ms"] < 100, on_time=result["p95_ms"] <= args.latency + 150,
+                  bonded=all(s["forwarded"] > 0 for s in links),
+                  recovered=all(s["tail"] > 0 for s in links if not profiles or profiles[s["name"]][-1].up_mbps))
+    if profiles:
+        if args.abr:
+            with (folder / "bitrate.csv").open() as file:
+                rows = list(csv.DictReader(file))
+            rates = [int(row["target_kbps"]) for row in rows]
+            result["bitrate"] = dict(min_kbps=min(rates), max_kbps=max(rates),
+                                     changes=sum(a != b for a, b in zip(rates, rates[1:])),
+                                     ts_kbps=round((folder / "encoded.ts").stat().st_size * 8 / args.seconds / 1000),
+                                     max_encode_lag_ms=max(int(row["late_ms"]) for row in rows))
+            checks["schedule"] = len(rows) == args.seconds * 30
+        else:
+            checks["schedule"] = counts[0] == result["sent"]
+        checks["rejoined"] = all(event["resumed_ms"] is not None for event in result["recoveries"])
+        result["playback"] = playback(output)
+        checks["audio_continuity"] = (result["playback"]["audio"]["frames"] > 0 and
+                                      result["playback"]["audio"]["max_missing_ms"] < 100)
+    if scenario in ("loss", "chaos"):
+        checks["loss_injected"] = sum(s["lost"] for s in links) > 0
+    if result["outages"]:
+        checks["outage_exercised"] = sum(s["blackout"] for s in links) > 0
+    with (folder / "decode.log").open("w") as log:
+        decoded = subprocess.run([
+            "ffmpeg", "-nostats", "-xerror", "-i", output, "-map", "0:v:0", "-map", "0:a:0",
+            "-af", "silencedetect=noise=-45dB:d=0.1", "-progress", "pipe:1", "-f", "null", "-",
+        ], stdout=subprocess.PIPE, stderr=log, text=True)
+    progress = dict(line.split("=", 1) for line in decoded.stdout.splitlines() if "=" in line)
+    result["frames"] = int(progress.get("frame", 0))
+    checks["decoded"] = decoded.returncode == 0 and result["frames"] == args.seconds * 30
+    if checks["decoded"]:
+        checks["tone"] = "silence_start" not in (folder / "decode.log").read_text()
+    else:
+        with (folder / "audio.log").open("w") as log:
+            audio = subprocess.run([
+                "ffmpeg", "-nostats", "-i", output, "-map", "0:a:0", "-af",
+                "aresample=48000:async=1,silencedetect=noise=-45dB:d=0.1", "-f", "null", "-",
+            ], stderr=log)
+        checks["tone"] = audio.returncode == 0 and "silence_start" not in (folder / "audio.log").read_text()
+    encoded = folder / "encoded.ts" if args.abr else source
+    try:
+        quality, wire = compare(folder, args.seconds, encoded, source if args.abr else args.video)
+        quality.update(availability(encoded, output, wire))
+        result["quality"] = quality
+        checks["picture"] = quality["usable_pct"] == 100
+    except (subprocess.CalledProcessError, ValueError, KeyError, IndexError) as error:
+        result["quality_error"] = f"{type(error).__name__} (see quality.log)"
+        checks["picture"] = False
+    if "quality" in result:
+        (folder / "quality.json").write_text(json.dumps(result["quality"], indent=2) + "\n")
+    return dict(scenario=scenario, checks=checks, passed=all(checks.values()), **result)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--only", choices=SCENARIOS + ROUTES)
+    choice.add_argument("--irl", action="store_true")
+    choice.add_argument("--trace", type=Path)
+    choice.add_argument("--soak", action="store_true")
+    parser.add_argument("--links", type=int, choices=[2, 3], default=3)
+    parser.add_argument("--record", action="store_true")
+    parser.add_argument("--abr", choices=["fight", "belabox", "fixed"])
+    parser.add_argument("--receiver", choices=["stock", "patched", "belabox", "belabox-patched"], default="stock")
+    parser.add_argument("--video", type=Path, help="Local video for a frame-paced route")
+    parser.add_argument("--video-kbps", type=int, default=3200)
+    parser.add_argument("--seconds", type=int)
+    parser.add_argument("--latency", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--mode", choices=["classic", "experimental"], default="classic")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args()
+    if args.list:
+        print(*SCENARIOS, *ROUTES, sep="\n")
+        return 0
+    paced = bool(args.soak or args.irl or args.trace or args.only in ROUTES)
+    if (args.abr or args.record) and not paced:
+        parser.error("--abr and --record need --irl, --trace or a street route")
+    if args.out is None:
+        args.out = HERE / "report" / ("irl" if paced else "")
+    if args.video and (not paced or not args.video.is_file() or
+                       args.video.resolve() in [(args.out / file).resolve() for file in ("source.ts", "reference.mkv")]):
+        parser.error("--video requires an existing local file outside the source.ts output and an IRL route")
+    if args.seconds is None:
+        args.seconds = 300 if args.soak else 24 if paced else 6
+    if not 500 <= args.video_kbps <= 15000 or (not paced and args.video_kbps != 3200):
+        parser.error("--video-kbps needs an IRL route and a rate between 500 and 15000")
+    scenarios = ROUTES if args.irl else SCENARIOS
+    if args.trace or args.only:
+        scenarios = ["trace" if args.trace else args.only]
+    if args.soak:
+        if not 15 <= args.seconds <= 28800:
+            parser.error("Use 15–28800 seconds per continuous soak")
+        args.out.mkdir(parents=True, exist_ok=True)
+        args.trace = args.out / "soak.csv"
+        roam(args.trace, args.seconds, args.seed, args.links)
+        scenarios = ["soak"]
+    profiles = {}
+    if paced:
+        try:
+            for name in scenarios:
+                profiles[name] = read_trace(args.trace or HERE / "routes" / f"{name}.csv", args.seconds)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+    if not 3 <= args.seconds <= (28800 if args.soak or args.trace else 3600) or not 120 <= args.latency <= 10000:
+        parser.error("Use up to 3600 seconds per built-in route or 28800 for traces, and 120–10000 ms latency")
+    subprocess.run([HERE / "build.sh", "live" if args.abr else "fixed"], check=True)
+    if args.receiver != "stock":
+        subprocess.run([HERE / "peers.sh", args.receiver], check=True)
+    args.out.mkdir(parents=True, exist_ok=True)
+    source_path = args.out / ("reference.mkv" if args.abr else "source.ts")
+    fixture(source_path, args.seconds, paced, args.video_kbps, args.video)
+    if args.abr:
+        counts = None
+    elif paced:
+        counts = schedule(source_path, args.out / "frames.json")
+    else:
+        counts = ((source_path.stat().st_size + 1127) // 1128, (args.seconds - 0.5) * 500)
+    with source_path.open("rb") as source:
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    results = []
+    report = dict(abr=args.abr, receiver=args.receiver, seconds=args.seconds, latency_ms=args.latency, seed=args.seed, mode=args.mode,
+                  source_sha256=digest.hexdigest(), video_kbps=args.video_kbps, frame_paced=paced,
+                  transport_modified=bool(subprocess.check_output(
+                      ["git", "status", "--porcelain", "--", "Moblin/Media/Srtla", "Moblin/Media/HaishinKit/Srt"],
+                      cwd=HERE.parents[1])),
+                  receiver_library="Moblin Catalyst" if args.receiver.endswith("patched") else "Homebrew",
+                  belabox_revision="37862da3d0c13b46956efd3f88877053293d97d6" if args.receiver.startswith("belabox") else None,
+                  host_libsrt=subprocess.check_output(["pkg-config", "--modversion", "srt"], text=True).strip(),
+                  revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
+                  results=results)
+    lines = ["# Moblin SRTLA", "",
+             f"{args.receiver}, {args.mode}, {args.seconds} s, {args.video_kbps} kbps video, {args.latency} ms, seed {args.seed}", ""]
+    sources = credits(args.video, args.trace)
+    if sources:
+        report["sources"] = sources
+        lines.extend(f"[{title}]({url}) · [License]({license_url})  " for title, url, license_url in sources)
+        lines.append("")
+    for scenario in scenarios:
+        if paced:
+            trace = args.trace or HERE / "routes" / f"{scenario}.csv"
+            copy = args.out / f"{scenario}.csv"
+            if trace.resolve() != copy.resolve():
+                shutil.copyfile(trace, copy)
+        try:
+            result = run(args, scenario, profiles.get(scenario, {}), counts)
+            drops = sum(link["lost"] + link["blackout"] + link["overflow"] for link in result["links"])
+            detail = (f"{result['received']}/{result['sent']} delivered, {drops} dropped on wire, "
+                      f"{result['retransmits']} retransmits, {result['p95_ms']:.1f} ms p95, "
+                      f"{result['max_gap_ms']:.1f} ms max gap")
+            if paced:
+                detail += f", {result['playback']['video']['frames']} video frames decoded"
+            failed = [k for k, v in result["checks"].items() if not v]
+            if failed:
+                detail += ", failed " + ", ".join(failed)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            detail = f"{exc} (see {scenario}/stream.log)"
+            result = dict(scenario=scenario, error=detail, passed=False)
+        results.append(result)
+        lines.append(f"- {scenario} {'PASS' if result['passed'] else 'FAIL'} — {detail}")
+        print(lines[-1], flush=True)
+        if "quality" in result:
+            quality = result["quality"]
+            lines.append(f"  - {quality['usable_pct']}% usable A/V slots, {quality['longest_impaired_ms']} ms "
+                         f"longest impairment. Luma SSIM for encoder {quality['encode']['ssim_y']}, "
+                         f"transport {quality['wire']['ssim_y']}, end to end {quality['viewer']['ssim_y']}")
+        if "bitrate" in result:
+            rate = result["bitrate"]
+            lines.append(f"  - {args.abr} requested {rate['min_kbps']}–{rate['max_kbps']} kbps, "
+                         f"{rate['changes']} changes, {rate['ts_kbps']} kbps mean TS")
+        if "playback" in result:
+            for link in result["links"]:
+                lines.append(f"  - {link['name']} forwarded {link['forwarded']} media datagrams, "
+                             f"{link['overflow']} queue drops, {link['max_queue_ms']} ms peak queue wait, "
+                             f"{link['reverse_drops']} return drops, {link['restarts']} relay restarts")
+            for event in result["recoveries"]:
+                delay = "no traffic" if event["resumed_ms"] is None else f"{event['resumed_ms']} ms to first forward"
+                lines.append(f"  - {event['link']} offline {event['down']}–{event['up']} s, {delay}")
+            player = result["playback"]
+            lines.append(f"  - Longest decoded timestamp gaps were {player['video']['max_missing_ms']} ms "
+                         f"for video and {player['audio']['max_missing_ms']} ms for audio")
+        (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        (args.out / "summary.md").write_text("\n".join(lines) + "\n")
+    print(args.out)
+    return int(any("error" in r or (args.check and not r["passed"]) for r in results))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

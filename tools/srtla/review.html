@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SRTLA picture comparison</title>
+<style>
+body{margin:0 auto;max-width:950px;color:var(--foreground,#202329);font:14px/1.45 var(--font-sans,system-ui)}
+nav,.bar,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+nav{margin:10px 0}button,select{font:inherit;color:inherit;background:var(--background,white);border:1px solid var(--border,#bbb);border-radius:7px;padding:5px 10px;cursor:pointer}
+button[aria-pressed=true]{background:var(--foreground,#202329);color:var(--background,white)}
+figure{position:relative;margin:0;overflow:hidden;border-radius:8px;--split:50%}img{width:100%;display:block}
+#original{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+figure:after{content:"";position:absolute;left:var(--split);top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 4px #000;pointer-events:none}
+input{margin:0;flex:1;min-width:80px;accent-color:var(--foreground,#202329)}
+footer{margin:8px 0 14px}small,footer,.muted{color:var(--muted-foreground,#646975);font-size:12px}
+.bar{margin:7px 0}.name{width:68px}.track{flex:1;height:9px;border-radius:2px;overflow:hidden;background:var(--secondary,#eee)}.fill{height:100%;background:var(--chart-2,#278676)}
+.value{font-variant-numeric:tabular-nums;width:55px;text-align:right}
+#rates{margin:4px 0 12px;font-size:13px;font-variant-numeric:tabular-nums}
+</style>
+<body><strong id="moment"></strong>
+<nav><button>Fixed</button><button>Fight</button><button>BELABOX</button>
+<select aria-label="Compare input with"><option>Received</option><option>Encoded</option></select></nav>
+<figure><img id="output" alt="Selected stream frame"><img id="original" alt="Original source frame"></figure>
+<footer>Input<input type="range" min="0" max="100" value="50" aria-label="Input image fraction"><span id="side"></span></footer>
+<div id="rates"></div><strong id="duration"></strong><section></section>
+<small>Each 1/30 s slot needs both audio and video timestamps and a transport luma SSIM of at least 0.95.</small>
+<script>
+const data=__REPORT__;
+const el=s=>document.querySelector(s),buttons=[...document.querySelectorAll("button")];
+let choice=0;
+el("#moment").textContent="Same frame at "+(data.frame/30).toFixed(2)+" s · Lowest transport SSIM in "+buttons[data.selected].textContent;
+el("#original").src=data.images[0];
+function select(i){
+ choice=i; const stage=el("select").selectedIndex,row=data.rows[i];
+ buttons.forEach((b,j)=>b.setAttribute("aria-pressed",j===i));
+ el("#output").src=data.images[1+2*i+stage];el("#side").textContent=buttons[i].textContent+" · "+el("select").value;
+ el("#rates").textContent="Run mean · "+row.ts_kbps+" kbps TS · "+(+row[stage?"encoder_ssim":"viewer_ssim"]).toFixed(4)+" luma SSIM vs input · "+row.missing+" missing messages";
+}
+el("input").oninput=e=>el("figure").style.setProperty("--split",e.target.value+"%");
+el("select").onchange=()=>select(choice);
+el("#duration").textContent="Usable A/V slots over "+data.seconds+" seconds";
+buttons.forEach((b,i)=>{
+ b.onclick=()=>select(i);
+ const score=+data.rows[i].usable_pct;
+ el("section").insertAdjacentHTML("beforeend",`<div class="bar"><span class="name">${b.textContent}</span><div class="track"><div class="fill" style="width:${score}%"></div></div><span class="value">${score}%</span></div>`);
+});select(data.selected);
+</script></body></html>
