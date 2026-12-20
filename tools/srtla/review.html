@@ -16,7 +16,7 @@ footer{margin:8px 0 14px}small,footer,.muted{color:var(--muted-foreground,#64697
 #rates{margin:4px 0 12px;font-size:13px;font-variant-numeric:tabular-nums}
 </style>
 <body><strong id="moment"></strong>
-<nav><button>Fixed</button><button>Fight</button><button>BELABOX</button>
+<nav>
 <select aria-label="Compare input with"><option>Received</option><option>Encoded</option></select></nav>
 <figure><img id="output" alt="Selected stream frame"><img id="original" alt="Original source frame"></figure>
 <footer>Input<input type="range" min="0" max="100" value="50" aria-label="Input image fraction"><span id="side"></span></footer>
@@ -24,7 +24,13 @@ footer{margin:8px 0 14px}small,footer,.muted{color:var(--muted-foreground,#64697
 <small>Each 1/30 s slot needs both audio and video timestamps and a transport luma SSIM of at least 0.95.</small>
 <script>
 const data=__REPORT__;
-const el=s=>document.querySelector(s),buttons=[...document.querySelectorAll("button")];
+const el=s=>document.querySelector(s);
+const buttons=data.rows.map(row=>{
+ const button=document.createElement("button");
+ button.textContent=({fixed:"Fixed",fight:"Fight",belabox:"BELABOX",adaptive:"Adaptive"})[row.policy];
+ el("nav").insertBefore(button,el("select"));
+ return button;
+});
 let choice=0;
 el("#moment").textContent="Same frame at "+(data.frame/30).toFixed(2)+" s · Lowest transport SSIM in "+buttons[data.selected].textContent;
 el("#original").src=data.images[0];

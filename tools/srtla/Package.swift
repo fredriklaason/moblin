@@ -13,5 +13,6 @@ let package = Package(
             "libsrt",
             .product(name: "Collections", package: "swift-collections"),
         ]),
+        .testTarget(name: "HarnessTests", dependencies: ["Harness"]),
     ]
 )

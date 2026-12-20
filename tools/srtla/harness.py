@@ -19,6 +19,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from field import credits
+from packets import PacketTrace, missing_evidence
 from radio import Direction, read_trace, roam
 from quality import compare, availability
 from record import Recorder
@@ -27,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
+MODES = ("classic", "experimental", "failover", "retry", "repair")
 
 
 def fixture(path, seconds, paced, bitrate, video):
@@ -121,7 +123,8 @@ def recoveries(profiles):
 
 def counters():
     return dict(data=0, forwarded=0, lost=0, blackout=0, overflow=0, tail=0, retransmits=0,
-                control_drops=0, reverse_drops=0, max_queue_ms=0, bytes_forwarded=0)
+                control_drops=0, reverse_drops=0, max_queue_ms=0, bytes_forwarded=0,
+                same_link=0, other_link=0, retry_drops=0, nak_packets=0)
 
 
 def belabox(stack, proc, port, folder):
@@ -148,6 +151,7 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
              for name, samples in profiles.items()]
     events = recoveries(profiles)
     recorder = Recorder(names) if args.record else None
+    packets = PacketTrace(stack.enter_context((folder / "packets.csv").open("w", newline="")) if args.packets else None)
     timeline = defaultdict(counters)
     with selectors.DefaultSelector() as ready:
         ready.register(proc.stdout, selectors.EVENT_READ, None)
@@ -174,6 +178,10 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
             while due and due[0][0] <= now:
                 _, _, sock, packet, dest, link, tail, enqueued = heapq.heappop(due)
                 sock.sendto(packet, dest)
+                if dest != server and start is not None and packet[:2] == b"\x80\x03":
+                    i = links.index(sock)
+                    timeline[int(now - start), i]["nak_packets"] += 1
+                    packets.nak(now - start, names[i], packet, sequence)
                 if recorder and dest != server:
                     recorder.observe(now, names[links.index(sock)], False, packet, len(packet) + 28)
                 if link is not None:
@@ -229,7 +237,6 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                 row = timeline[int(t), i]
                 if data:
                     row["data"] += 1
-                    row["retransmits"] += int(bool(packet[4] & 4))
                 j = bisect.bisect_right(ends, t)
                 reason = None
                 delay = 0.01
@@ -246,6 +253,8 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                     delay = (0.012, 0.035)[i] + rng.uniform(0, 0.012)
                     if data and 0.5 < t < args.seconds - 0.5 and rng.random() < 0.025:
                         reason = "lost"
+                if data:
+                    packets.attempt(t, names[i], index, bool(packet[4] & 4), reason, row)
                 if reason:
                     if data:
                         row[reason] += 1
@@ -280,7 +289,7 @@ def run(args, scenario, profiles, counts):
     folder.mkdir(exist_ok=True)
     source = args.out / ("reference.mkv" if args.abr else "source.ts")
     output = folder / "received.ts"
-    for artifact in ("quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
+    for artifact in ("adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
         (folder / artifact).unlink(missing_ok=True)
     with ExitStack() as stack:
         links = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(len(profiles) or 2)]
@@ -290,6 +299,7 @@ def run(args, scenario, profiles, counts):
                    "live" if args.abr else args.out / "frames.json" if profiles else "-",
                    *(str(link.getsockname()[1]) for link in links)]
         env = dict(os.environ, HARNESS_BELABOX=str(int(args.receiver.startswith("belabox"))))
+        env["HARNESS_PACKETS"] = str(int(args.packets))
         if args.abr:
             env.update(HARNESS_ABR=args.abr, HARNESS_KBPS=str(args.video_kbps), HARNESS_SECONDS=str(args.seconds),
                        HARNESS_ENCODER=str(HERE / ".build/encode"))
@@ -307,6 +317,11 @@ def run(args, scenario, profiles, counts):
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+    if args.packets:
+        with (folder / "missing.csv").open() as ranges, (folder / "packets.csv").open() as events:
+            result["missing_evidence"] = missing_evidence(ranges, events)
+        if sum(result["missing_evidence"].values()) != result["sent"] - result["received"]:
+            raise ValueError("Missing sequence ranges do not match the receiver count")
     links = result["links"]
     checks = dict(complete=result["sent"] == result["received"], identical=result["identical"],
                   continuous=result["max_gap_ms"] < 100, on_time=result["p95_ms"] <= args.latency + 150,
@@ -372,14 +387,15 @@ def main():
     choice.add_argument("--soak", action="store_true")
     parser.add_argument("--links", type=int, choices=[2, 3], default=3)
     parser.add_argument("--record", action="store_true")
-    parser.add_argument("--abr", choices=["fight", "belabox", "fixed"])
+    parser.add_argument("--packets", action="store_true", help="Log send attempts, received NAK ranges and missing message ranges")
+    parser.add_argument("--abr", choices=["fight", "belabox", "fixed", "adaptive"])
     parser.add_argument("--receiver", choices=["stock", "patched", "belabox", "belabox-patched"], default="stock")
     parser.add_argument("--video", type=Path, help="Local video for a frame-paced route")
     parser.add_argument("--video-kbps", type=int, default=3200)
     parser.add_argument("--seconds", type=int)
     parser.add_argument("--latency", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--mode", choices=["classic", "experimental", "failover"], default="classic")
+    parser.add_argument("--mode", choices=MODES, default="classic")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")

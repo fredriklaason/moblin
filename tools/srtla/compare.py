@@ -6,12 +6,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from harness import HERE, ROUTES
+from harness import HERE, MODES, ROUTES
 from review import review
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare three bitrate policies on one route")
+    parser = argparse.ArgumentParser(description="Compare bitrate policies on one route")
+    parser.add_argument("--mode", choices=MODES, default="classic")
+    parser.add_argument("--adaptive", action="store_true", help="Include the experimental delay controller")
     parser.add_argument("--out", type=Path, default=HERE / "report" / "compare")
     parser.add_argument("--only", choices=ROUTES, default="crowd")
     parser.add_argument("--trace", type=Path)
@@ -28,9 +30,12 @@ def main():
     trace = route.read_bytes()
     source = None
     results = []
-    for mode in ("fixed", "fight", "belabox"):
+    policies = ["fixed", "fight", "belabox"]
+    if args.adaptive:
+        policies.append("adaptive")
+    for mode in policies:
         folder = args.out / mode
-        command = [sys.executable, HERE / "harness.py", "--abr", mode, "--out", folder,
+        command = [sys.executable, HERE / "harness.py", "--abr", mode, "--mode", args.mode, "--out", folder,
                    "--receiver", args.receiver, "--video-kbps", str(args.video_kbps),
                    "--latency", str(args.latency), "--seconds", str(args.seconds), "--seed", str(args.seed)]
         command.extend(["--trace", route] if args.trace else ["--only", args.only])
@@ -45,7 +50,7 @@ def main():
         if "quality" not in result:
             raise SystemExit(f"Could not compare pictures. See {folder / scenario / 'quality.log'}")
         q = result["quality"]
-        results.append(dict(policy=mode, passed=result["passed"], ts_kbps=result["bitrate"]["ts_kbps"],
+        results.append(dict(policy=mode, mode=args.mode, passed=result["passed"], ts_kbps=result["bitrate"]["ts_kbps"],
                             sent=result["sent"], missing=result["sent"] - result["received"],
                             encoder_ssim=q["encode"]["ssim_y"], transport_ssim=q["wire"]["ssim_y"],
                             viewer_ssim=q["viewer"]["ssim_y"], usable_pct=q["usable_pct"],

@@ -86,25 +86,28 @@ IEEE DataPort requires authenticated access. These data are not included.
 
 ## Comparing pictures and adaptive bitrate
 
-Run the three controllers on one route, or select a single policy.
+Compare bitrate policies on one route, or run one at a time.
 
 ```sh
 ./tools/srtla/compare.py --only crowd --receiver patched
+./tools/srtla/compare.py --only crowd --receiver patched --mode repair --adaptive --out /tmp/repair
 ./tools/srtla/compare.py --only commute --video /path/to/clip.mov --video-kbps 6000 --out /tmp/commute
 ./tools/srtla/harness.py --only walk --abr belabox --receiver belabox-patched --out /tmp/walk --check
 ```
 
-The comparison runs fixed, Fight and BELABOX sequentially. It verifies the
+The comparison runs fixed, Fight and BELABOX sequentially. `--adaptive`
+adds the experimental delay controller. `--mode` selects the same sender
+policy for each run. The comparison verifies the
 lossless source hash and identical route bytes, then writes
 `report/compare/comparison.csv` with a pass flag for each policy. A failed
 quality check remains a valid comparison. Open `report/compare/index.html` to
 switch controllers and slide between the source and either decoded stage at
 the same source timestamp. The chosen moment is the lowest transport
-SSIM across the three policies. Use the full-run metrics for averages.
+SSIM across the selected policies. Use the full-run metrics for averages.
 Use the individual harness with
 `--check` for a regression gate.
 
-All three `--abr` modes use the same live encoder. FFmpeg prepares a lossless
+All `--abr` modes use the same live encoder. FFmpeg prepares a lossless
 720p30 clip and AAC tone. The native helper decodes it and reconfigures x264
 before each frame. Moblin's Swift controllers use the running sender's RTT,
 packets in flight, send rate, latency and smoothed transport rate. Fight
@@ -112,6 +115,16 @@ updates every 200 ms, BELABOX every 20 ms. `--video-kbps` is the ceiling.
 `bitrate.csv` logs requests, actual TS bytes, RTT, packets in flight and
 encoder lateness. `encoded.ts` holds the exact transmitted source.
 Without `--abr` the harness uses its original pre-encoded fixture.
+
+The harness-only `--abr adaptive` samples the age of the oldest pending
+packet and the sender RTT every 100 ms. It subtracts the minimum RTT over
+the last 300 samples to estimate how much of the latency budget is being
+consumed by queueing or missing feedback. It reduces the target under
+sustained pressure and probes upward every half second when conditions
+allow. The floor is 250 kbps. `adaptive.csv` records the inputs and decisions.
+A lost ACK can inflate the age even with ample capacity. Compare usable
+audio and video, longest impairment, end-to-end SSIM and delivery gaps
+before interpreting a higher bitrate as an improvement.
 
 Each completed capture produces the following evidence.
 
@@ -330,12 +343,64 @@ as in the app. A long outage can therefore require a relay restart and group
 registration. Results collected before this cleanup was enabled can
 underestimate rejoin time.
 
+## Following lost packets across links
+
+The sender experiments build on each other. The app keeps its existing
+defaults. The harness modes work with either bonding receiver.
+
+- `--mode retry` adds alternate routing to `failover`. For a retransmission,
+  avoid the path that lost the last attempt or still has the packet in
+  flight when a responsive alternative scores at least a quarter as high
+  as the best responsive link. A bounded cache holds 4096 sequence slots.
+  If a slot is reused, the old entry no longer influences selection.
+- `--mode repair` also handles lost feedback. With multiple packets in
+  flight and no requests queued, retry the oldest outstanding message
+  after three RTTs or 160 ms, whichever is longer. After any retry, wait
+  at least two RTTs and 80 ms. Stop requesting repairs when at most
+  half an RTT remains before the configured latency deadline. Delayed
+  acknowledgments can trigger extra traffic. Check `repair_requests` and
+  observed retransmissions separately.
+
+The modeled [feedback route](routes/feedback.csv) combines burst loss on
+both uplinks with a congested return path that moves from Wi-Fi to 5G.
+Use the same footage and receiver while varying one sender behavior.
+
+```sh
+./tools/srtla/field.py --video greenwich
+field=tools/srtla/.build/field
+for route in uplink feedback; do
+    for mode in failover retry repair; do
+        ./tools/srtla/harness.py --mode "$mode" --trace "tools/srtla/routes/$route.csv" \
+            --video "$field/greenwich.webm" --seconds 21 --video-kbps 4500 --packets \
+            --receiver belabox-patched --out "tools/srtla/report/$route-$mode"
+    done
+done
+./tools/srtla/harness.py --soak --links 3 --seed 19 --seconds 360 --video "$field/greenwich.webm" \
+    --video-kbps 4500 --mode repair --abr adaptive --receiver belabox-patched --out /tmp/repair-19
+```
+
+Per-link totals and `timeline.csv` include retries on the same or another
+link, dropped retries and delivered NAK packet counts. The previous path
+is known only while an attempt is in the 8192-slot history. With `--packets`,
+`packets.csv` contains send attempts, relay drop reasons and NAK ranges
+that reached the sender. `missing.csv` lists gaps in receiver delivery.
+Both use inclusive, zero-based message indices from the SRT handshake.
+These logs contain no payload and can grow large during a soak.
+
+`missing_evidence` in the report groups missing messages by what the relay
+observed. It first separates messages with no send attempt and those with
+at least one attempt accepted into a relay queue. Acceptance does not
+guarantee arrival before playout. For the remaining messages it distinguishes
+no observed NAK, no retry after a NAK, all attempts on one path and attempts
+across multiple paths. A missing NAK may have been lost or never sent.
+
 ## Short regression suite
 
 ```sh
 ./tools/srtla/harness.py --check
 ./tools/srtla/harness.py --only chaos --seconds 24 --seed 19 --check
 python3 -m unittest discover -s tools/srtla
+(cd tools/srtla && ./build.sh && swift test -c release)
 ```
 
 `just test-srtla` accepts the same flags as the script. Use `--list` for names.

@@ -23,6 +23,14 @@ func run() throws {
     var last: UInt64?
     var maxGap = 0.0
     var previous = -1
+    var missing: FileHandle?
+    if ProcessInfo.processInfo.environment["HARNESS_PACKETS"] == "1" {
+        let path = output.deletingLastPathComponent().appendingPathComponent("missing.csv")
+        try Data("first,last\n".utf8).write(to: path)
+        missing = try FileHandle(forWritingTo: path)
+        try missing?.seekToEnd()
+    }
+    defer { try? missing?.close() }
     var delivery = Array(repeating: 0, count: live == nil ? workload.times.last! / 1_000_000 + 1 : Int(ProcessInfo.processInfo.environment["HARNESS_SECONDS"]!)!)
     var source = delivery
     var gaps = delivery.map { _ in 0.0 }
@@ -33,6 +41,9 @@ func run() throws {
         let (index, stamp, us) = try stream.delivery(sequence: sequence)
         if stamp == 0 { break }
         guard index > previous else { throw "Duplicate or out-of-order delivery" }
+        if index > previous + 1 {
+            try missing?.write(contentsOf: Data("\(previous + 1),\(index - 1)\n".utf8))
+        }
         previous = index
         let second = us / 1_000_000
         delivery[second] += 1
@@ -48,6 +59,9 @@ func run() throws {
     try received.synchronize()
     let times = stream.sourceTimes()
     let expected = times.count
+    if expected > previous + 1 {
+        try missing?.write(contentsOf: Data("\(previous + 1),\(expected - 1)\n".utf8))
+    }
     for us in times { source[us / 1_000_000] += 1 }
     let path = live == nil ? args[1] : output.deletingLastPathComponent().appendingPathComponent("encoded.ts").path
     let identical = FileManager.default.contentsEqual(atPath: path, andPath: output.path)
@@ -57,6 +71,7 @@ func run() throws {
         "sent": expected, "received": delays.count, "identical": identical && delays.count == expected,
         "max_gap_ms": maxGap, "p95_ms": delays.isEmpty ? 0 : delays[delays.count * 95 / 100],
         "sender_retransmits": stats.pktRetransTotal, "naks": stats.pktRecvNakTotal,
+        "repair_requests": stream.repairRequests(),
         "sender_drops": stats.pktSndDropTotal, "relay_restarts": stream.restartCounts(ports: ports),
         "source_per_second": source, "delivered_per_second": delivery, "gap_ms_per_second": gaps,
     ]

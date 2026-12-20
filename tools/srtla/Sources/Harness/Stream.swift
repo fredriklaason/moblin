@@ -3,7 +3,7 @@ import Network
 
 final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     private let sender: SrtSender
-    private let failover: Bool
+    private let mode: String
     private let implementation: SettingsStreamSrtlaImplementation
     private let workload: Workload
     private let live: Live?
@@ -20,16 +20,18 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     private lazy var client = SrtlaClient(
         delegate: self, passThrough: false, mpegtsPacketsPerPacket: 7, packetPadding: false,
         networkInterfaceNames: [], connectionPriorities: .init(), srtImplementation: .moblin,
-        srtlaImplementation: implementation, preferResponsiveLinks: failover
+        srtlaImplementation: implementation,
+        preferResponsiveLinks: mode == "failover" || mode == "retry" || mode == "repair",
+        preferAlternateRetransmissions: mode == "retry" || mode == "repair"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
         self.workload = workload
         self.live = live
         times = workload.times
-        failover = mode == "failover"
+        self.mode = mode
         implementation = mode == "experimental" ? .experimental : .classic
-        sender = SrtSender(streamId: nil, latency: latency, experimental: false)
+        sender = SrtSender(streamId: nil, latency: latency, experimental: false, repairStalls: mode == "repair")
         sender.delegate = self
     }
 
@@ -128,6 +130,16 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
             data.withUnsafeBytes { sender.enqueue(packet: sender.newDataPacket(payload: $0), now: now) }
         }
         sender.send(now: now)
+    }
+
+    func repairRequests() -> Int {
+        srtlaClientQueue.sync { sender.repairRequests }
+    }
+
+    func pendingMs() -> Int64 {
+        srtlaClientQueue.sync {
+            sender.oldestPendingPacketTime()?.duration(to: .now).milliseconds ?? 0
+        }
     }
 
     func stats() -> SrtPerformanceData { sender.getPerformanceData()! }

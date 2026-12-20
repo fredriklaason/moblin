@@ -13,6 +13,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private var bytes: Int64 = 0
     private var transport: Int64
     private var algorithm: AdaptiveBitrate?
+    private var adaptive: AdaptiveController?
     private var ticks = 0
 
     init(input: String, output: String, latency: UInt16) {
@@ -29,6 +30,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
         } else if mode == "belabox" {
             algorithm = AdaptiveBitrateSrtBelabox(targetBitrate: target, delegate: self)
+        } else if mode == "adaptive" {
+            adaptive = AdaptiveController(target: target, latencyMs: self.latency)
         } else {
             rate.mutate { $0 = target }
         }
@@ -39,6 +42,26 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     func start(client: SrtlaClient, stream: Stream) {
+        if let adaptive {
+            do {
+                try startAdaptive(adaptive, stream: stream)
+            } catch {
+                stream.srtlaError(message: "Cannot start adaptive log: \(error)")
+                return
+            }
+        } else {
+            startController(client: client, stream: stream)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try self.encode(stream)
+            } catch {
+                stream.srtlaError(message: "Encoder failed \(error)")
+            }
+        }
+    }
+
+    private func startController(client: SrtlaClient, stream: Stream) {
         let interval = mode == "fight" ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
@@ -54,11 +77,31 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
                 mbpsSendRate: stats.mbpsSendRate, relaxed: false
             ))
         }
-        DispatchQueue.global(qos: .userInitiated).async {
+    }
+
+    private func startAdaptive(_ adaptive: AdaptiveController, stream: Stream) throws {
+        let header = "ms,bitrate_kbps,age_ms,send_kbps,rtt_ms,base_rtt_ms,in_flight,excess_ms,"
+            + "state\n"
+        let path = folder.appendingPathComponent("adaptive.csv")
+        try Data(header.utf8).write(to: path)
+        let log = try FileHandle(forWritingTo: path)
+        try log.seekToEnd()
+        let start = ContinuousClock.now
+        timer.startPeriodic(interval: AdaptiveController.interval) {
+            let now = start.duration(to: .now).seconds
+            let stats = stream.stats()
+            let age = stream.pendingMs()
+            adaptive.update(stats: stats, pendingMs: Double(age), now: now)
+            self.rate.mutate { $0 = UInt32(adaptive.bitrate) }
+            let line = [
+                String(Int(now * 1000)), String(adaptive.bitrate / 1000), String(age),
+                String(Int(stats.mbpsSendRate * 1000)), String(stats.msRtt), String(adaptive.baseRtt),
+                String(stats.pktFlightSize), String(Int(adaptive.excess)), adaptive.state,
+            ].joined(separator: ",") + "\n"
             do {
-                try self.encode(stream)
+                try log.write(contentsOf: Data(line.utf8))
             } catch {
-                stream.srtlaError(message: "Encoder failed \(error)")
+                stream.srtlaError(message: "Cannot write adaptive log: \(error)")
             }
         }
     }
