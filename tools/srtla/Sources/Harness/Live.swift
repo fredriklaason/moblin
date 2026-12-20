@@ -144,7 +144,13 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         let request = Pipe()
         let reply = Pipe()
         helper.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HARNESS_ENCODER"]!)
-        helper.arguments = [input, String(frames), String(target / 1000)]
+        var first = 0
+        if let epoch = ProcessInfo.processInfo.environment["HARNESS_EPOCH"].flatMap(Double.init) {
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds) / 1e9 - epoch
+            first = max(0, Int(elapsed * 30))
+            guard first < frames else { throw "Recovery window ended" }
+        }
+        helper.arguments = [input, String(frames - first), String(target / 1000), String(first)]
         helper.standardInput = request
         helper.standardOutput = reply
         let sent = folder.appendingPathComponent("encoded.ts")
@@ -157,9 +163,9 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         try helper.run()
         let clock = ContinuousClock()
         var start = clock.now
-        for i in 0 ..< frames {
+        for i in first ..< frames {
             let us = i * 1_000_000 / 30
-            let deadline = start + .microseconds(us)
+            let deadline = start + .microseconds((i - first) * 1_000_000 / 30)
             let delay = clock.now.duration(to: deadline).microseconds
             if delay > 0 { Thread.sleep(forTimeInterval: Double(delay) / 1e6) }
             let word = requestWord.value
@@ -170,8 +176,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
                 throw "Invalid encoded frame"
             }
             let frame = size == 0 ? Data() : try reply.fileHandleForReading.exact(Int(size))
-            if i == 0 { start = clock.now }
-            let late = (start + .microseconds(us)).duration(to: clock.now).milliseconds
+            if i == first { start = clock.now }
+            let late = i == first ? 0 : deadline.duration(to: clock.now).milliseconds
             let stats = stream.stats()
             let line = "\(i),\(kbps),\(size),\(stats.msRtt),\(stats.pktFlightSize),\(late),\(word >> 24)\n"
             try log.write(contentsOf: Data(line.utf8))

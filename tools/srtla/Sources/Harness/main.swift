@@ -19,6 +19,14 @@ func run() throws {
     try Data().write(to: output)
     let received = try FileHandle(forWritingTo: output)
     defer { try? received.close() }
+    var arrivals: FileHandle?
+    if ProcessInfo.processInfo.environment["HARNESS_RECOVERY"] == "1" {
+        let path = output.deletingLastPathComponent().appendingPathComponent("arrivals.csv")
+        try Data("frame,uptime_ns\n".utf8).write(to: path)
+        arrivals = try FileHandle(forWritingTo: path)
+        try arrivals?.seekToEnd()
+    }
+    defer { try? arrivals?.close() }
     var delays: [Double] = []
     var last: UInt64?
     var maxGap = 0.0
@@ -61,6 +69,10 @@ func run() throws {
         while arrivalBytes.count <= bin { arrivalBytes.append(0) }
         arrivalBytes[bin] += payload.count
         try received.write(contentsOf: payload)
+        if let arrivals {
+            let frame = (us * 30 + 500_000) / 1_000_000
+            try arrivals.write(contentsOf: Data("\(frame),\(now)\n".utf8))
+        }
     }
     try received.synchronize()
     let times = stream.sourceTimes()

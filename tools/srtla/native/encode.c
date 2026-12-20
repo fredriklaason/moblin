@@ -154,7 +154,8 @@ static void stamp(Clock *c, uint8_t *r, int video, int64_t pcr) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc != 4 && argc != 5) return 2;
+    int first = argc == 5 ? atoi(argv[4]) : 0;
     int frames = atoi(argv[2]);
     AVFormatContext *in = NULL, *out = NULL;
     check(avformat_open_input(&in, argv[1], NULL, NULL));
@@ -192,6 +193,8 @@ int main(int argc, char **argv) {
     for (int t = 0; t < TIERS; t++) setup_tier(&tiers[t], t, decoder);
     AVPacket *pkt = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
+    int64_t resume = av_rescale_q(first, (AVRational){1, 30}, video->time_base);
+    if (first) check(av_seek_frame(in, video->index, resume, AVSEEK_FLAG_BACKWARD));
     int shown = -1, since = 0;
     int64_t delay = av_rescale(out->max_delay - out->output_ts_offset, 90000, AV_TIME_BASE);
     Clock clock = {-1, 15};
@@ -209,12 +212,21 @@ int main(int argc, char **argv) {
             if (rc == AVERROR_EOF && got) break;
             check(rc);
             if (pkt->stream_index == 1) {
+                if (first && av_compare_ts(pkt->pts, audio->time_base, resume, video->time_base) < 0) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
                 av_packet_rescale_ts(pkt, audio->time_base, a->time_base);
                 pkt->stream_index = a->index;
                 check(av_write_frame(out, pkt));
             } else if (pkt->stream_index == 0) {
                 check(avcodec_send_packet(decoder, pkt));
                 check(avcodec_receive_frame(decoder, frame));
+                if (first && frame->best_effort_timestamp < resume) {
+                    av_frame_unref(frame);
+                    av_packet_unref(pkt);
+                    continue;
+                }
                 got = 1;
                 since++;
                 tick = av_rescale_q(frame->best_effort_timestamp, video->time_base, v->time_base);

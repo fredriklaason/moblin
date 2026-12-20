@@ -400,12 +400,126 @@ was queued after recovery and delivered before the next outage.
 A strict `rejoined` failure is expected for the brief windows even if
 the other path delivers all media. The [dead zone](routes/dead-zone.csv)
 removes all three links for about 12 seconds. Use 30 seconds. A disconnect
-ends the harness session. No automatic app reconnect is simulated.
+ends the session by default. Use `--reconnect` for repeated attempts.
 
-These stress traces model effects on packets. They do not exercise DHCP,
-NAT rebinding, changing IP addresses, captive portal authentication,
-DNS, carrier selection, phone thermal throttling or background suspension.
-Validate those separately on devices. The seeded distribution deliberately
+### Overlapping faults
+
+```sh
+cd tools/srtla
+./fuzz.py --overlap --links 3 --seed 713 --seconds 30 --out /tmp/combined.csv
+./harness.py --trace /tmp/combined.csv --seconds 30 --seed 713 --mode classic \
+    --abr fight --video-kbps 4500 --receiver belabox-patched --out /tmp/combined
+```
+
+With `--overlap`, every incident affects at least two links. Failures
+start together, at staggered times, or just before another link recovers.
+A Wi-Fi fade can turn into an outage as one cellular link overloads and
+the other loses its return path. On two links the cellular connection can
+experience both impairments at once. Other incidents include shared tower
+overload and two simultaneous return-path failures. A return-path outage
+drops all feedback, including ACKs and keepalives. The overlap generator
+uses its own incident mix. Omit the option for the original eleven faults.
+
+### Address changes and NAT rebinding
+
+```sh
+cd tools/srtla
+./harness.py --only clean --seconds 18 --rebind '3:a,10:b' --out /tmp/ports
+ip=$(ipconfig getifaddr en0)
+./harness.py --only clean --seconds 18 --rebind "3:a,10:b@$ip" --out /tmp/addresses
+```
+
+Each event changes the UDP source port seen by the receiver. An optional
+`@IPv4` also changes the source IP. Supply an address already assigned to
+this Mac. Choose the active interface in the second example. The sender
+keeps its existing destination. Receiver-facing sockets connect only to
+the loopback receiver. The old mappings discard late replies and count
+them separately. No routing changes, aliases or upstream service are
+required. These artifacts include local IP addresses and ports.
+
+Use a trace link name, a zero-based link index, or `a` and `b` on unpaced
+runs. Times are seconds from the first media packet, or from the start
+of the first attempt in reconnect mode. Compare `rebind.csv` and
+`rebind.json` with the receiver log. A registration reply or other
+recognized traffic from the receiver confirms that it knows the new
+mapping. A forward alone cannot establish that. A receiver response
+can still be lost on the simulated return path.
+
+`--refresh-registration` enables an experimental SRTLA sender option.
+A registered link checks for silence every 250 ms. After at least twice
+its measured RTT and at least 350 ms with packets pending, or 1500 ms
+when idle, it sends a registration for its existing group. Retries are
+limited to one per second. The normal five-second timeout still applies.
+The option defaults off in the app and harness. The sender never sees
+the fault schedule. Compare otherwise identical runs with this flag
+off and on, including a healthy control.
+
+### Automatic reconnect and verified media recovery
+
+```sh
+cd tools/srtla
+./harness.py --trace routes/dead-zone.csv --seconds 30 --reconnect \
+    --mode classic --abr fight --receiver belabox-patched --out /tmp/recovery
+head -4 routes/dead-zone.csv > /tmp/healthy.csv
+./harness.py --trace /tmp/healthy.csv --seconds 30 --reconnect --abr fight \
+    --rebind '4:wifi,4:5g-a,4:5g-b,17:wifi,17:5g-a,17:5g-b' \
+    --refresh-registration --receiver belabox-patched --out /tmp/move
+```
+
+Use a single trace and full-frame live encoding. Supply `--video` for
+local footage or `--reference` for matched comparisons. The harness
+models [Moblin's five-second retry](../../Moblin/Various/Model/ModelStream.swift)
+and [six-second SRTLA connection timeout](../../Moblin/Various/Media.swift).
+`--retry-delay 1` tests a shorter wait between attempts. Use classic for
+the normal sender behavior. Repair and other opt-in modes change link
+selection and registration. Ordinary harness runs retain their existing
+startup behavior.
+
+To vary outage length while retaining the same staggered return, shift
+the three recovery rows of the dead-zone trace together. The original
+outage begins at 5.37 s and lasts 12.03 s.
+
+```sh
+cd tools/srtla
+for gap in 5 10 12 30 60; do
+    awk -F, -v OFS=, -v gap="$gap" 'NR > 1 && $1 >= 17.4 { $1 = $1 + gap - 12.03 } 1' \
+        routes/dead-zone.csv > "/tmp/gap-$gap.csv"
+    for delay in 5 1; do
+        ./harness.py --trace "/tmp/gap-$gap.csv" --seconds "$((gap + 20))" \
+            --reconnect --retry-delay "$delay" --abr fight --mode classic \
+            --receiver belabox-patched --video-kbps 4500 --out "/tmp/gap-$gap-$delay"
+    done
+done
+```
+
+Each retry starts fresh sender and receiver processes. The trace clock
+keeps running through setup, disconnects and retries. The live encoder
+seeks to the current source frame and begins with a fresh keyframe.
+Earlier address changes carry over without firing again. A port change
+during a disconnected interval has no live mapping to move. A new
+session always uses new sockets. Each attempt has separate logs and
+media under `attempt-N/`. Use the attempts listed in `recovery.json` for
+the current run.
+
+`verified_s` counts source frames where decoded pixels match the local
+encode, a 997 Hz audio tone is present above -45 dBFS and the receiver
+logged the frame. The timeline includes initial connection and retry
+gaps. For each interval with every uplink down, recovery time starts
+when the first uplink returns. It ends at receiver delivery of the
+first frame in one continuous second of verified A/V with no arrival
+gap over 200 ms. Only fresh source frames within that recovery window
+qualify. This includes SRT latency and excludes OBS decoding and scene
+transitions. The recovery check requires a verified return in each
+window, a drained final attempt and one verified second in the last
+two seconds. A passing recovery check can still include severe gaps.
+Inspect frame totals and the longest unverified interval separately.
+
+This exercises real local UDP sockets, SRTLA and SRT, with simulated
+radio conditions. The receiver is restarted on each full retry, so
+stale server groups across sessions are outside this model. DHCP,
+carrier NAT behavior, OS interface callbacks, captive portal login,
+DNS, physical radios, background suspension and encoder thermals still
+need device validation. The seeded distribution deliberately
 overrepresents faults and cannot estimate their frequency in the field.
 
 ## Long runs

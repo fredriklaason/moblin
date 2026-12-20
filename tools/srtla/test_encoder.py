@@ -55,9 +55,9 @@ def packets(data):
         yield pid, payload, pcr is not None
 
 
-def run(source, ticks):
+def run(source, ticks, first=0):
     chunks = []
-    with subprocess.Popen([ENCODER, source, str(len(ticks)), "2500"], stdin=subprocess.PIPE,
+    with subprocess.Popen([ENCODER, source, str(len(ticks)), "2500", str(first)], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as helper:
         for tier, kbps in ticks:
             helper.stdin.write(struct.pack(">I", tier << 24 | kbps))
@@ -120,6 +120,18 @@ class EncoderTests(unittest.TestCase):
                                 "frame=media_type,pts_time,width,height,key_frame,pict_type,nb_samples",
                                 "-of", "json", cls.output], capture_output=True, text=True, check=True)
         cls.frames = json.loads(probe.stdout)["frames"]
+
+    def test_resume_between_keyframes_preserves_source_clock(self):
+        from reconnect import audible, pictures
+        first = 83
+        ticks = [(0, 2500)] * (len(self.ticks) - first)
+        path = self.folder / "resume.ts"
+        path.write_bytes(b"".join(run(self.source, ticks, first)))
+        self.assertEqual(decode_errors(path)[0], 0)
+        self.assertEqual(sorted(pictures(path)), list(range(first, len(self.ticks))))
+        audio = audible(path)
+        self.assertTrue(first <= min(audio) <= first + 1)
+        self.assertGreaterEqual(max(audio), len(self.ticks) - 2)
 
     def test_chunks_are_whole_ts_packets(self):
         self.assertTrue(all(len(chunk) % 188 == 0 for chunk in self.chunks))

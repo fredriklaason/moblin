@@ -67,7 +67,27 @@ struct SrtlaLinkHealth {
     }
 }
 
+struct SrtlaRegistrationRefresh {
+    private var last: ContinuousClock.Instant?
+
+    mutating func shouldSend(now: ContinuousClock.Instant, received: ContinuousClock.Instant,
+                             rtt: Int, pending: Bool) -> Bool {
+        let minimum = pending ? 350 : 1500
+        guard received.duration(to: now) >= .milliseconds(max(minimum, 2 * rtt)) else {
+            return false
+        }
+        if let last, last.duration(to: now) < .seconds(1) {
+            return false
+        }
+        last = now
+        return true
+    }
+}
+
 class RemoteConnection: @unchecked Sendable {
+    var refreshRegistration = false
+    private var refreshTimer: SimpleTimer?
+    private var refresh = SrtlaRegistrationRefresh()
     var health: SrtlaLinkHealth?
     var type: NWInterface.InterfaceType?
     private var connection: NWConnection? {
@@ -301,6 +321,8 @@ class RemoteConnection: @unchecked Sendable {
     }
 
     private func cancelAllTimers() {
+        refreshTimer?.stop()
+        refreshTimer = nil
         keepaliveTimer.stop()
         connectTimer.stop()
     }
@@ -497,6 +519,19 @@ class RemoteConnection: @unchecked Sendable {
         health?.confirm(now: .now)
         delegate?.remoteConnectionOnRegistered()
         connectTimer.stop()
+        if refreshRegistration {
+            refresh = SrtlaRegistrationRefresh()
+            refreshTimer = SimpleTimer(queue: srtlaClientQueue)
+            refreshTimer?.startPeriodic(interval: 0.25) { [weak self] in
+                guard let self, self.state == .registered, self.hasFullGroupId else {
+                    return
+                }
+                if self.refresh.shouldSend(now: .now, received: self.latestReceivedTime,
+                                           rtt: self.rtt, pending: !self.packetsInFlight.isEmpty) {
+                    self.sendSrtlaReg2()
+                }
+            }
+        }
         keepaliveTimer.startPeriodic(interval: 1) {
             let now = ContinuousClock.now
             self.sendSrtlaKeepalive()

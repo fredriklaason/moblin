@@ -22,7 +22,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         networkInterfaceNames: [], connectionPriorities: .init(), srtImplementation: .moblin,
         srtlaImplementation: implementation,
         preferResponsiveLinks: ["failover", "retry", "repair", "guarded"].contains(mode),
-        preferAlternateRetransmissions: ["retry", "repair", "guarded"].contains(mode)
+        preferAlternateRetransmissions: ["retry", "repair", "guarded"].contains(mode),
+        refreshRegistration: ProcessInfo.processInfo.environment["HARNESS_REFRESH"] == "1"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
@@ -38,7 +39,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     }
 
     func run(ports: [UInt16]) {
-        client.start(uri: "srtla://127.0.0.1:\(ports[0])", timeout: 5, dnsLookupStrategy: .system)
+        let timeout: Double = ProcessInfo.processInfo.environment["HARNESS_RECOVERY"] == "1" ? 6 : 5
+        client.start(uri: "srtla://127.0.0.1:\(ports[0])", timeout: timeout, dnsLookupStrategy: .system)
         for port in ports {
             let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .init(rawValue: port)!)
             let id = UUID()

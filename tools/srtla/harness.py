@@ -24,6 +24,8 @@ from packets import PacketTrace, missing_evidence
 from radio import Direction, read_trace, roam
 from quality import compare, availability, measure_tone
 from record import Recorder
+from rebind import Rebinder, parse as rebind_events, unavailable
+from reconnect import Disconnect, recover
 
 HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
@@ -178,23 +180,36 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
         server = (HOST, belabox(stack, proc, port, folder) if args.receiver.startswith("belabox") else port)
         for i, link in enumerate(links):
             ready.register(link, selectors.EVENT_READ, i)
+        rebinder = None
+        if args.rebind:
+            rebinder = Rebinder(rebind_events(args.rebind, names), names, ready, server,
+                                resume=getattr(args, "attempt_start", 0))
+            stack.callback(rebinder.close)
+            stack.callback(rebinder.export, folder, folder / "belabox.log")
         peers = [None] * len(links)
         rng = random.Random(args.seed)
         windows = faults(scenario, args.seconds, args.seed)
         due = []
         serial = 0
-        start = None
+        start = getattr(args, "epoch", None)
         sequence = None
         deadline = time.monotonic() + args.seconds + args.latency / 1000 + 12
+        if args.reconnect:
+            deadline = start + args.seconds + args.latency / 1000 + 5
         ends = [window[1] for window in windows]
         while True:
             now = time.monotonic()
             if now > deadline:
                 write_timeline(folder, names, timeline, None)
                 raise TimeoutError("Timed out waiting for delivered media")
+            if rebinder:
+                rebinder.tick(start)
             while due and due[0][0] <= now:
                 _, _, sock, packet, dest, link, tail, enqueued = heapq.heappop(due)
-                sock.sendto(packet, dest)
+                if rebinder and dest == server:
+                    rebinder.send(links.index(sock), packet)
+                else:
+                    sock.sendto(packet, dest)
                 if dest != server and start is not None and packet[:2] == b"\x80\x03":
                     i = links.index(sock)
                     timeline[int(now - start), i]["nak_packets"] += 1
@@ -215,7 +230,9 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                         write_timeline(folder, names, timeline, None)
                         messages = (folder / "stream.log").read_text(errors="replace").splitlines()
                         if "SRT disconnected" in messages or "Connection was broken" in messages:
-                            raise RuntimeError("SRT disconnected before media drained")
+                            raise Disconnect("SRT disconnected before media drained")
+                        if "connect timer expired" in messages or "Recovery window ended" in messages:
+                            raise Disconnect(messages[-1])
                         raise RuntimeError("Transport ended before media drained")
                     result = json.loads(output)
                     stats = []
@@ -229,11 +246,19 @@ def relay(proc, links, args, scenario, profiles, counts, folder, stack):
                         budgets = {name: (samples[0].up_mbps, samples[0].down_mbps, samples[0].queue_kb)
                                    for name, samples in profiles.items()}
                         recorder.export(folder, budgets, args.seconds)
+                    if rebinder:
+                        result["rebind"] = rebinder.summary()
                     write_timeline(folder, names, timeline, result)
                     return result
                 i = key.data
                 sock = key.fileobj
-                packet, addr = sock.recvfrom(2048)
+                if rebinder and rebinder.owns(sock):
+                    received = rebinder.read(sock)
+                    if received is None:
+                        continue
+                    packet, addr, sock = received[1], server, links[i]
+                else:
+                    packet, addr = sock.recvfrom(2048)
                 upstream = addr != server
                 if upstream:
                     peers[i] = addr
@@ -309,12 +334,15 @@ def write_timeline(folder, names, timeline, result):
             writer.writerow([t, sent, delivered, sent - delivered, round(result["gap_ms_per_second"][t], 2)])
 
 
-def run(args, scenario, profiles, counts):
-    folder = args.out / scenario
+def media_source(args):
+    return args.reference or args.out / ("reference.mkv" if args.abr else "source.ts")
+
+
+def transport(args, scenario, profiles, counts, folder):
     folder.mkdir(exist_ok=True)
-    source = args.reference or args.out / ("reference.mkv" if args.abr else "source.ts")
+    source = media_source(args)
     output = folder / "received.ts"
-    for artifact in ("adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
+    for artifact in ("rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
         (folder / artifact).unlink(missing_ok=True)
     with ExitStack() as stack:
         links = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(len(profiles) or 2)]
@@ -324,7 +352,10 @@ def run(args, scenario, profiles, counts):
                    "live" if args.abr else args.out / "frames.json" if profiles else "-",
                    *(str(link.getsockname()[1]) for link in links)]
         env = dict(os.environ, HARNESS_BELABOX=str(int(args.receiver.startswith("belabox"))))
+        env["HARNESS_REFRESH"] = str(int(args.refresh_registration))
         env["HARNESS_PACKETS"] = str(int(args.packets))
+        if args.reconnect:
+            env.update(HARNESS_RECOVERY="1", HARNESS_EPOCH=str(args.epoch))
         if args.abr:
             env.update(HARNESS_ABR=args.abr, HARNESS_KBPS=str(args.video_kbps), HARNESS_SECONDS=str(args.seconds),
                        HARNESS_ENCODER=str(HERE / ".build/encode"))
@@ -345,6 +376,14 @@ def run(args, scenario, profiles, counts):
                 except PermissionError:
                     if proc.poll() is None:
                         proc.kill()
+    return result
+
+
+def run(args, scenario, profiles, counts):
+    folder = args.out / scenario
+    result = transport(args, scenario, profiles, counts, folder)
+    source = media_source(args)
+    output = folder / "received.ts"
     if args.packets:
         with (folder / "missing.csv").open() as ranges, (folder / "packets.csv").open() as events:
             result["missing_evidence"] = missing_evidence(ranges, events)
@@ -374,6 +413,9 @@ def run(args, scenario, profiles, counts):
         result["playback"] = playback(output)
         checks["audio_continuity"] = (result["playback"]["audio"]["frames"] > 0 and
                                       result["playback"]["audio"]["max_missing_ms"] < 100)
+    if "rebind" in result:
+        rebound = result["rebind"]
+        checks["rebind_recognized"] = 0 < rebound["scheduled"] == rebound["fired"] == rebound["recognized"]
     if scenario in ("loss", "chaos"):
         checks["loss_injected"] = sum(s["lost"] for s in links) > 0
     if result["outages"]:
@@ -426,6 +468,11 @@ def main():
     choice.add_argument("--irl", action="store_true")
     choice.add_argument("--trace", type=Path)
     choice.add_argument("--soak", action="store_true")
+    parser.add_argument("--refresh-registration", action="store_true", help="Probe silent paths with a rate-limited SRTLA registration")
+    parser.add_argument("--reconnect", action="store_true", help="Retry disconnected live sessions on the original trace clock")
+    parser.add_argument("--retry-delay", type=float, help="Seconds after each failure before retrying (default 5)")
+    parser.add_argument("--rebind", action="append", metavar="SECONDS:LINK[@IPV4],...",
+                        help="Move a link's receiver-facing UDP source to a new port, or a new local IPv4, at media time SECONDS")
     parser.add_argument("--links", type=int, choices=[2, 3], default=3)
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--packets", action="store_true", help="Log send attempts, received NAK ranges and missing message ranges")
@@ -443,6 +490,10 @@ def main():
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
+    if args.retry_delay is not None and (not args.reconnect or not 0 <= args.retry_delay <= 60):
+        parser.error("--retry-delay needs --reconnect and a value between 0 and 60 seconds")
+    if args.reconnect and (not args.trace or not args.abr or args.abr in ("ladder", "survival") or args.record):
+        parser.error("--reconnect needs --trace and a full-frame --abr without --record")
     if args.list:
         print(*SCENARIOS, *ROUTES, sep="\n")
         return 0
@@ -483,6 +534,15 @@ def main():
             parser.error(str(exc))
     if not 3 <= args.seconds <= (28800 if args.soak or args.trace else 3600) or not 120 <= args.latency <= 10000:
         parser.error("Use up to 3600 seconds per built-in route or 28800 for traces, and 120–10000 ms latency")
+    if args.rebind:
+        try:
+            events = [event for name in scenarios for event in rebind_events(args.rebind, list(profiles.get(name, {})) or ["a", "b"])]
+        except ValueError as exc:
+            parser.error(str(exc))
+        if not events or max(event.second for event in events) >= args.seconds:
+            parser.error("--rebind needs at least one event before --seconds")
+        if problems := unavailable(events):
+            parser.error("Cannot bind --rebind address " + "; ".join(problems))
     (HERE / ".build").mkdir(exist_ok=True)
     with (HERE / ".build" / "harness.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -490,7 +550,7 @@ def main():
         if args.receiver != "stock":
             subprocess.run([HERE / "peers.sh", args.receiver], check=True)
     args.out.mkdir(parents=True, exist_ok=True)
-    source_path = args.reference or args.out / ("reference.mkv" if args.abr else "source.ts")
+    source_path = media_source(args)
     if args.reference:
         meta = json.loads(subprocess.check_output([
             "ffprobe", "-v", "error", "-show_entries", "stream=codec_name,avg_frame_rate,pix_fmt:format=duration",
@@ -516,7 +576,7 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(abr=args.abr, receiver=args.receiver, seconds=args.seconds, latency_ms=args.latency, seed=args.seed, mode=args.mode,
+    report = dict(refresh_registration=args.refresh_registration, abr=args.abr, receiver=args.receiver, seconds=args.seconds, latency_ms=args.latency, seed=args.seed, mode=args.mode,
                   source_sha256=digest.hexdigest(), video_kbps=args.video_kbps, frame_paced=paced,
                   transport_modified=bool(subprocess.check_output(
                       ["git", "status", "--porcelain", "--", "Moblin/Media/Srtla", "Moblin/Media/HaishinKit/Srt"],
@@ -527,7 +587,7 @@ def main():
                   harness_modified=bool(subprocess.check_output(
                       ["git", "status", "--porcelain", "--", "."], cwd=HERE)),
                   revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=HERE, text=True).strip(),
-                  results=results)
+                  rebind=args.rebind, results=results)
     if args.reference:
         report["reference"] = str(args.reference)
     else:
@@ -551,6 +611,8 @@ def main():
             copy = args.out / f"{scenario}.csv"
             if trace.resolve() != copy.resolve():
                 shutil.copyfile(trace, copy)
+        if args.reconnect:
+            return recover(args, profiles[scenario], report, lines, transport)
         try:
             result = run(args, scenario, profiles.get(scenario, {}), counts)
             drops = sum(link["lost"] + link["blackout"] + link["overflow"] + link["mtu"] for link in result["links"])
@@ -583,6 +645,10 @@ def main():
             rate = result["bitrate"]
             lines.append(f"  - {args.abr} requested {rate['min_kbps']}–{rate['max_kbps']} kbps, "
                          f"{rate['changes']} changes, {rate['ts_kbps']} kbps mean TS")
+        if "rebind" in result:
+            rebound = result["rebind"]
+            lines.append(f"  - {rebound['recognized']}/{rebound['scheduled']} source rebinds answered by the receiver on the new path, "
+                         f"slowest after {rebound['max_recognized_after_ms']} ms, {rebound['stale_packets']} receiver datagrams to retired paths")
         if "playback" in result:
             for link in result["links"]:
                 lines.append(f"  - {link['name']} forwarded {link['forwarded']} media datagrams, "

@@ -110,9 +110,10 @@ def match_runs(runs):
         run, = report["results"]
         route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
-        policy = report["mode"], report["abr"]
+        mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
+        policy = mode, report["abr"]
         common = tuple(report[k] for k in ("seconds", "latency_ms", "receiver", "video_kbps", "source_sha256"))
-        signature = common, hashlib.sha256(route).digest()
+        signature = common, report.get("rebind"), hashlib.sha256(route).digest()
         if settings.setdefault(seed, signature) != signature:
             raise ValueError(f"Different source, route or settings for seed {seed} in {folder}")
         if seed in groups[policy]:

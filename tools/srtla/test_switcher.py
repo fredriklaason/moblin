@@ -69,6 +69,19 @@ class MatchedRunsTests(unittest.TestCase):
         (folder / "trace.csv").write_text(route)
         return folder
 
+    def test_rebind_schedule_must_match_between_controllers(self):
+        a = self.capture("a", "fight", 7)
+        b = self.capture("b", "fight", 7)
+        config = b / "report.json"
+        report = json.loads(config.read_text())
+        report.update(refresh_registration=True)
+        config.write_text(json.dumps(report))
+        self.assertEqual(match_runs([a, b])[str(b)], ("repair+refresh", "fight"))
+        report.update(rebind=["3:a"])
+        config.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "Different source, route or settings"):
+            match_runs([a, b])
+
     def test_refuses_unpaired_seeds(self):
         with self.assertRaisesRegex(ValueError, "same seeds"):
             match_runs([self.capture("a", "fight", 7), self.capture("b", "recovery", 19)])

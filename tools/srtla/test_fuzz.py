@@ -1,3 +1,6 @@
+import bisect
+import hashlib
+import itertools
 import math
 import os
 import random
@@ -7,7 +10,7 @@ from collections import deque
 from dataclasses import replace
 from pathlib import Path
 
-from fuzz import FAULTS, generate
+from fuzz import FAULTS, OVERLAP_FAULTS, generate
 from harness import record_forward, recoveries
 from radio import Direction, FaultSample, read_trace
 
@@ -67,14 +70,15 @@ class FaultTests(unittest.TestCase):
     def test_packet_trains(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "trace.csv"
-            for seed in range(int(os.environ.get("SRTLA_FUZZ_SEEDS", "10"))):
+            seeds = range(int(os.environ.get("SRTLA_FUZZ_SEEDS", "10")))
+            for seed, overlap in itertools.product(seeds, (False, True)):
                 rng = random.Random(seed)
                 links = rng.choice([2, 3])
                 seconds = rng.randint(24, 90)
-                generate(path, seconds, seed, links)
+                generate(path, seconds, seed, links, overlap)
                 for name, rows in read_trace(path, seconds).items():
                     for upstream in (False, True):
-                        with self.subTest(seed=seed, link=name, upstream=upstream):
+                        with self.subTest(seed=seed, overlap=overlap, link=name, upstream=upstream):
                             model = Direction(rows, upstream, f"{seed}/{name}/{upstream}")
                             t = 0
                             while t < seconds:
@@ -87,3 +91,124 @@ class FaultTests(unittest.TestCase):
                                     self.assertFalse(model.duplicate or model.held)
                                 t += rng.expovariate(25 if upstream else 8)
                             self.assertIn(model.send(seconds + 5, 64)[0], (None, "lost"))
+
+
+def state(rows, t):
+    return rows[bisect.bisect_right([r.second for r in rows], t) - 1]
+
+
+def episodes(routes):
+    spans = []
+    for name, rows in routes.items():
+        impaired = []
+        for row in rows:
+            if row.fault == "healthy" and impaired:
+                core = [r for r in impaired if r.fault != "recovery"][-1].second
+                recovery = next(r.second for r in impaired if r.fault == "recovery")
+                spans.append((impaired[0].second, row.second, name, impaired[0].fault, core, recovery))
+                impaired = []
+            elif row.fault != "healthy":
+                impaired.append(row)
+    return sorted(spans)
+
+
+def incidents(routes):
+    groups = []
+    for span in episodes(routes):
+        if groups and span[0] < max(s[1] for s in groups[-1]):
+            groups[-1].append(span)
+        else:
+            groups.append([span])
+    return groups
+
+
+class OverlapTests(unittest.TestCase):
+    def trace(self, temp, seconds, seed, links):
+        path = Path(temp) / f"{seconds}-{seed}-{links}.csv"
+        generate(path, seconds, seed, links, overlap=True)
+        return path, read_trace(path, seconds)
+
+    def test_default_schedules_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "trace.csv"
+            for seed, links, digest in [
+                    (601, 3, "dac04c55eecf259d8fd555b07f45e35a4f309e3f6b210557ebd7dd32f167591a"),
+                    (19, 2, "3de6a18dd42a77a0eb99d0cbf88775b849cd9bdfb2ce0e80a1fae6473535d795")]:
+                generate(path, 90, seed, links)
+                self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+
+    def test_replayable_valid_and_recovered(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for seed in range(60):
+                links = 2 + seed % 2
+                seconds = (24, 60, 300)[seed % 3]
+                with self.subTest(seed=seed, links=links, seconds=seconds):
+                    path, routes = self.trace(temp, seconds, seed, links)
+                    first = path.read_bytes()
+                    expected = set(OVERLAP_FAULTS) - ({"overload-ack"} if links == 3 else set())
+                    self.assertEqual(len(routes), links)
+                    faults = {s.fault for group in routes.values() for s in group}
+                    self.assertEqual(faults, expected | {"healthy"})
+                    for group in routes.values():
+                        self.assertEqual(group[-1].fault, "healthy")
+                        self.assertTrue(group[-1].up_mbps and group[-1].down_mbps)
+                        self.assertLessEqual(group[-1].second, seconds - 5)
+                    self.assertTrue(all(event["up"] > event["down"] for event in recoveries(routes)))
+                    self.trace(temp, seconds, seed, links)
+                    self.assertEqual(first, path.read_bytes())
+
+    def test_wifi_loss_overload_and_ack_blackout_at_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for seed in range(40):
+                for links in (2, 3):
+                    with self.subTest(seed=seed, links=links):
+                        _, routes = self.trace(temp, 24 + seed, seed, links)
+                        moments = sorted({r.second for rows in routes.values() for r in rows})
+                        found = False
+                        for t in moments:
+                            now = {name: state(rows, t) for name, rows in routes.items()}
+                            wifi = now["wifi"].fault == "wifi-loss" and not now["wifi"].up_mbps
+                            cells = [s for name, s in now.items() if name != "wifi"]
+                            overload = any(s.fault.startswith("overload") and s.rtt_ms > 120 for s in cells)
+                            ack = any(not s.down_mbps and s.up_mbps for s in cells)
+                            found |= wifi and overload and ack
+                        self.assertTrue(found)
+
+    def test_simultaneous_staggered_and_rolling_failures_on_different_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for seed in range(20):
+                for links in (2, 3):
+                    with self.subTest(seed=seed, links=links):
+                        _, routes = self.trace(temp, 120, seed, links)
+                        groups = incidents(routes)
+                        self.assertGreaterEqual(len(groups), 5)
+                        kinds = set()
+                        for group in groups:
+                            self.assertGreaterEqual(len(group), 2)
+                            self.assertEqual(len({span[2] for span in group}), len(group))
+                            cores = sorted((span[4], span[5]) for span in group)
+                            spread = (cores[-1][0] - cores[0][0]) / (max(s[1] for s in group) - group[0][0])
+                            together = max(c[0] for c in cores) < min(c[1] for c in cores)
+                            if spread < 0.03 and together:
+                                kinds.add("simultaneous")
+                            elif together and spread > 0.08:
+                                kinds.add("staggered")
+                            if together and cores[0][1] - cores[1][0] < 0.12 * (cores[-1][1] - cores[0][0]):
+                                kinds.add("rolling")
+                        self.assertLessEqual({"simultaneous", "staggered", "rolling"}, kinds)
+
+    def test_durations_and_severities_vary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            _, routes = self.trace(temp, 600, 5, 3)
+            blackouts = [span[5] - span[4] for span in episodes(routes) if span[3] == "wifi-loss"]
+            self.assertGreater(max(blackouts), 2.5 * min(blackouts))
+            rtts = {r.rtt_ms for rows in routes.values() for r in rows if r.fault == "overload"}
+            self.assertGreater(max(rtts) - min(rtts), 200)
+            rates = {r.up_mbps for r in routes["wifi"] if r.fault == "wifi-loss" and r.up_mbps}
+            self.assertGreater(len(rates), 10)
+
+    def test_rejects_invalid_ranges(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for seconds, links in [(23, 3), (28801, 2), (60, 4)]:
+                with self.assertRaises(ValueError):
+                    generate(Path(temp) / "trace.csv", seconds, 1, links, overlap=True)

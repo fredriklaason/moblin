@@ -33,6 +33,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private var remoteConnections: [RemoteConnection] = []
     private var localListener: LocalListener?
     private weak let delegate: (any SrtlaDelegate)?
+    private let refreshRegistration: Bool
     private let preferResponsiveLinks: Bool
     private let preferAlternateRetransmissions: Bool
     private var lostPaths: SrtlaLostPathCache?
@@ -69,9 +70,11 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         srtImplementation: SettingsStreamSrtImplementation,
         srtlaImplementation: SettingsStreamSrtlaImplementation,
         preferResponsiveLinks: Bool = false,
-        preferAlternateRetransmissions: Bool = false
+        preferAlternateRetransmissions: Bool = false,
+        refreshRegistration: Bool = false
     ) {
         self.delegate = delegate
+        self.refreshRegistration = refreshRegistration && !passThrough
         self.preferResponsiveLinks = preferResponsiveLinks
         self.preferAlternateRetransmissions = preferAlternateRetransmissions && !passThrough
         self.passThrough = passThrough
@@ -368,6 +371,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         if preferResponsiveLinks, !passThrough {
             connection.health = SrtlaLinkHealth(now: .now)
         }
+        connection.refreshRegistration = refreshRegistration
         connection.delegate = self
         connection.start(host: host, port: port)
     }
