@@ -68,19 +68,16 @@ def second_bins(sizes, scores, video, audio):
     return bins
 
 
-def simulate(bins, cutoff, cut_seconds, return_seconds, margin):
+def switch_timeline(rates, cutoff, cut_seconds, return_seconds, margin):
     live = True
-    streak = live_seconds = good = 0
-    live_ssim = 0.0
+    streak = 0
     last_return = None
     short_returns = 0
     events = []
-    for second, (rate, active, ssim) in enumerate(bins, 1):
-        if live:
-            live_seconds += 1
-            good += active
-            live_ssim += ssim
-        if second == len(bins):
+    states = []
+    for second, rate in enumerate(rates, 1):
+        states.append(live)
+        if second == len(rates):
             break
         qualifying = rate < cutoff if live else rate >= cutoff + margin
         streak = streak + 1 if qualifying else 0
@@ -94,11 +91,34 @@ def simulate(bins, cutoff, cut_seconds, return_seconds, margin):
         live = not live
         events.append((second, "live" if live else "clips", rate))
         streak = 0
+    return states, events, short_returns
+
+
+def simulate(bins, cutoff, cut_seconds, return_seconds, margin):
+    rates = [rate for rate, _, _ in bins]
+    states, events, short_returns = switch_timeline(rates, cutoff, cut_seconds, return_seconds, margin)
+    live_seconds = sum(states)
+    good = sum(active for live, (_, active, _) in zip(states, bins) if live)
+    live_ssim = sum(ssim for live, (_, _, ssim) in zip(states, bins) if live)
     return dict(cutoff_kbps=cutoff, cut_seconds=cut_seconds, return_seconds=return_seconds,
                 margin_kbps=margin, live_s=live_seconds, clips_s=len(bins) - live_seconds,
                 active_live_s=round(good / 30, 2), impaired_live_s=round(live_seconds - good / 30, 2),
                 live_ssim=round(live_ssim / live_seconds, 6), cuts=sum(e[1] == "clips" for e in events),
                 returns=sum(e[1] == "live" for e in events), short_returns=short_returns), events
+
+
+def recovery_switches(sizes, seconds, first_frame, verified):
+    rates = [(sizes[i] if i < len(sizes) else 0) * 8 / 1000 for i in range(seconds)]
+    good = [sum(frame in verified for frame in range(start, start + 30))
+            for start in range(first_frame, first_frame + seconds * 30, 30)]
+    results = []
+    for cutoff, resume in ((800, 800), (1200, 1200), (1500, 1500), (2000, 2000), (800, 2000)):
+        states, events, _ = switch_timeline(rates, cutoff, 1, 3, resume - cutoff)
+        live_frames = sum(count for count, live in zip(good, states) if live)
+        results.append(dict(cutoff_kbps=cutoff, return_kbps=resume, below_s=sum(r < cutoff for r in rates),
+                            clips_s=seconds - sum(states), verified_live_frames=live_frames,
+                            unverified_live_frames=sum(states) * 30 - live_frames, events=events))
+    return dict(seconds=seconds, cut_seconds=1, return_seconds=3, policies=results)
 
 
 def match_runs(runs):
@@ -112,6 +132,7 @@ def match_runs(runs):
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
         for key, label in (("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),
+                           ("capacity_replay", "capacity-replay"), ("settled_keyframes", "settled-idr"),
                            ("rapid_registration", "rapid-reg"), ("resume_repair", "resume-repair"),
                            ("adaptive_registration", "adaptive-reg"), ("retry_handshake", "retry-handshake"),
                            ("recover_group", "recover-group")):

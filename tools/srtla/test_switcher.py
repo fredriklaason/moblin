@@ -3,10 +3,26 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from switcher import aggregate, match_runs, second_bins, simulate
+from switcher import aggregate, match_runs, recovery_switches, second_bins, simulate
 
 
 class SwitchTests(unittest.TestCase):
+    def test_recovery_switching_requires_three_complete_return_seconds(self):
+        sizes = [100000, 99999, 250000, 249999, 250000, 250000, 250000, 250000, 0]
+        result = recovery_switches(sizes, 8, 41, set(range(41, 101)) | {101, 251})
+        policy = result["policies"][-1]
+        self.assertEqual(policy["events"], [(2, "clips", 799.992), (7, "live", 2000)])
+        self.assertEqual(policy["clips_s"], 5)
+        self.assertEqual(policy["verified_live_frames"], 61)
+        self.assertEqual(policy["unverified_live_frames"], 29)
+        self.assertEqual(policy["below_s"], 1)
+        self.assertEqual(result["policies"][0]["clips_s"], 3)
+
+    def test_recovery_switching_counts_silence_after_delivery_stops(self):
+        policy = recovery_switches([250000], 5, 0, {})["policies"][-1]
+        self.assertEqual(policy["below_s"], 4)
+        self.assertEqual(policy["clips_s"], 3)
+
     def test_delivery_is_counted_in_decimal_kbps_and_silence_is_zero(self):
         scores = [dict(transport_ssim_y="1", viewer_ssim_y="0.75")] * 90
         slots = set(range(60))
@@ -114,6 +130,15 @@ class MatchedRunsTests(unittest.TestCase):
         config.write_text(json.dumps(report))
         with self.assertRaisesRegex(ValueError, "Different source, route or settings"):
             match_runs([a, b])
+
+    def test_capacity_and_keyframe_policies_are_distinct(self):
+        a = self.capture("a", "rebound", 23)
+        b = self.capture("b", "rebound", 23)
+        config = b / "report.json"
+        report = json.loads(config.read_text())
+        report.update(capacity_replay=True, settled_keyframes=True)
+        config.write_text(json.dumps(report))
+        self.assertEqual(match_runs([a, b])[str(b)], ("repair+capacity-replay+settled-idr", "rebound"))
 
     def test_refuses_unpaired_seeds(self):
         with self.assertRaisesRegex(ValueError, "same seeds"):

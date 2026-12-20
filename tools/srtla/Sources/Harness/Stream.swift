@@ -3,12 +3,17 @@ import Network
 
 struct KeyframeRecovery {
     let latencyMs: Int64
+    let settled: Bool
     private var lastProgress: ContinuousClock.Instant?
     private var lastRequest: ContinuousClock.Instant?
     private var previousAck: UInt32?
+    private var armedAt: ContinuousClock.Instant?
+    private var settledSince: ContinuousClock.Instant?
+    private var peakPendingMs: Int64 = 0
 
-    init(latencyMs: Int64) {
+    init(latencyMs: Int64, settled: Bool = false) {
         self.latencyMs = latencyMs
+        self.settled = settled
     }
 
     mutating func feedback(ack: UInt32, pendingMs: Int64, rttMs: Int64, now: ContinuousClock.Instant) -> Bool {
@@ -18,12 +23,37 @@ struct KeyframeRecovery {
         let stalled = lastProgress.map { $0.duration(to: now) >= .milliseconds(300) } ?? false
         previousAck = ack
         lastProgress = now
-        guard stalled, pendingMs >= max(300, latencyMs * 3 / 5), pendingMs >= rttMs + 150,
-              lastRequest.map({ $0.duration(to: now) >= .seconds(1) }) ?? true
-        else {
+        let stallPendingMs = max(300, latencyMs * 3 / 5)
+        let atRisk = stalled && pendingMs >= stallPendingMs && pendingMs >= rttMs + 150
+        if !settled {
+            guard atRisk, lastRequest.map({ $0.duration(to: now) >= .seconds(1) }) ?? true else {
+                return false
+            }
+            lastRequest = now
+            return true
+        }
+        if atRisk, armedAt == nil {
+            armedAt = now
+            peakPendingMs = 0
+        }
+        if stalled, armedAt != nil {
+            settledSince = now
+        }
+        guard let armedAt, let settledSince else {
+            return false
+        }
+        peakPendingMs = max(peakPendingMs, pendingMs)
+        let window = Duration.milliseconds(min(max(250, rttMs), 600))
+        let steady = settledSince.duration(to: now) >= window
+        let drained = pendingMs < stallPendingMs || pendingMs <= peakPendingMs / 2
+        let deadline = armedAt.duration(to: now) >= .milliseconds(max(1500, min(latencyMs * 2, 3000)))
+        let spaced = lastRequest.map { $0.duration(to: now) >= .seconds(2) } ?? true
+        guard steady, drained || deadline, spaced else {
             return false
         }
         lastRequest = now
+        self.armedAt = nil
+        self.settledSince = nil
         return true
     }
 }
@@ -58,7 +88,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
-        if ProcessInfo.processInfo.environment["HARNESS_RECOVERY_KEYFRAMES"] == "1" {
+        if ProcessInfo.processInfo.environment["HARNESS_SETTLED_KEYFRAMES"] == "1" {
+            recovery = KeyframeRecovery(latencyMs: Int64(latency), settled: true)
+        } else if ProcessInfo.processInfo.environment["HARNESS_RECOVERY_KEYFRAMES"] == "1" {
             recovery = KeyframeRecovery(latencyMs: Int64(latency))
         }
         self.workload = workload
@@ -70,7 +102,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
                            repairStalls: ["repair", "guarded"].contains(mode),
                            congestionAwareRepair: mode == "guarded",
                            retryHandshake: ProcessInfo.processInfo.environment["HARNESS_HANDSHAKE"] == "1",
-                           bandwidthAware: ProcessInfo.processInfo.environment["HARNESS_PACED_REPLAY"] == "1")
+                           bandwidthAware: ProcessInfo.processInfo.environment["HARNESS_PACED_REPLAY"] == "1",
+                           capacityReplay: ProcessInfo.processInfo.environment["HARNESS_CAPACITY_REPLAY"] == "1")
         sender.delegate = self
     }
 
@@ -100,9 +133,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         {
             let now = ContinuousClock.now
             let pending = sender.oldestPendingPacketTime()?.duration(to: now).milliseconds ?? 0
-            if recovery?.feedback(ack: packet.getUInt32Be(offset: 16), pendingMs: pending,
-                                  rttMs: Int64(stats().msRtt), now: now) == true
-            {
+            let ack = packet.getUInt32Be(offset: 16)
+            let rtt = Int64(stats().msRtt)
+            if recovery?.feedback(ack: ack, pendingMs: pending, rttMs: rtt, now: now) == true {
                 live?.requestRecoveryKeyframe()
             }
         }
@@ -113,7 +146,7 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         srtlaClientQueue.sync {
             let s = sender.replayStats
             return ["planned": s.planned, "released": s.released, "expired": s.expired,
-                    "skipped": s.skipped, "cancelled": s.cancelled]
+                    "skipped": s.skipped, "cancelled": s.cancelled, "withheld": s.withheld]
         }
     }
     func srtSenderOutput(packet: Data) {

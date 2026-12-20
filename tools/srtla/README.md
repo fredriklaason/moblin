@@ -679,6 +679,70 @@ buffering. A final change less than a second before the trace ends leaves
 too little media to pass. Use the separate blackout results for outages
 and the receiver logs to check individual path recovery.
 
+### Recovery under load
+
+Use the high-latency commands above with the same reference, seed, mode,
+registration and keyframe interval in each comparison. Start with one
+change per run. These experiments are opt-in.
+
+- Compare `--capacity-replay` with `--paced-replay` and with rapid
+  registration alone. The extra gate discards the rest of a replay plan
+  when the send queue is at least 20 ms old, acknowledgements cover less
+  than 90% of offered packets per second, or RTT has risen by at least
+  the greater of 40 ms and half the recent minimum. It requires a rate
+  sample before learning the minimum and withholds replay without enough
+  feedback. The estimate covers the entire bond. A single returning link
+  can still have much less capacity. Check `paced_replay_stats.withheld`
+  and `released` in each attempt. A run with zero planned packets never
+  tested the gate.
+- Compare `--settled-keyframes` with `--recovery-keyframes` using
+  `--keyframe-seconds 2` for both. The first advancing acknowledgement
+  after a qualifying stall arms the request. The sender waits for a
+  window of progress lasting one RTT, clamped to 250–600 ms. Another
+  gap of at least 300 ms restarts that window. The oldest pending packet
+  must be below the stall threshold or at most half the peak age.
+  After twice the playout budget, clamped to 1.5–3 s, only the progress
+  and spacing checks remain. Requests are at least two seconds apart.
+- Compare `--abr rebound` with `--abr fight` and `--abr calibrated`.
+  Rebound is a separate harness controller. It ignores startup RTT
+  samples for the first five 200 ms ticks. It measures delay above a
+  rolling RTT minimum, pending packet age above current RTT, retransmit
+  pressure and new sender drops. After congestion it pauses growth,
+  then probes faster when feedback stays quiet. Its transport rate
+  estimate uses sent bytes and can include retries. Compare delivered
+  rate, clip time and verified A/V together.
+
+The synthetic `latency-squeeze.csv` trace starts with Wi-Fi and two
+cellular paths. At 3.5 s Wi-Fi disappears and total uplink capacity falls
+to 1.45 Mbps. Cellular capacity recovers at 7.5 s and Wi-Fi returns at
+10 s. Using 20 seconds gives the switcher time to return after the fault.
+
+```sh
+cd tools/srtla
+for abr in fight calibrated rebound; do
+    ./harness.py --trace routes/latency-squeeze.csv --seconds 20 --reconnect \
+        --receiver belabox-patched --mode classic --latency 1000 --abr "$abr" \
+        --rapid-registration --video-kbps 4500 --keyframe-seconds 2 \
+        --seed 89 --out "/tmp/latency-squeeze-$abr"
+done
+```
+
+For each drained attempt with media, `recovery.json` includes a
+`switcher` simulation starting live on the first receiver read. It
+counts full seconds remaining from the first delivered source frame,
+excludes the final partial second and pads missing bins with zero.
+Each policy cuts after one second below threshold and returns after
+three consecutive seconds at or above its return threshold. State
+changes take effect the next second. The four equal cut and return
+thresholds are 800, 1200, 1500 and 2000 kbps. A fifth cuts below 800
+and requires 2000 to return. These are comparison settings. The model
+resets between attempts, so it excludes downtime between disconnected
+sessions. A bitrate-based switcher can stay live during corrupted video.
+The `verified_live_frames` and `unverified_live_frames` counts apply
+the simulated live state to the corresponding source seconds from the
+first delivered frame. This assumes steady playout. Use
+`post_start_unverified_s` for damage across the full recording.
+
 ## Long runs
 
 ```sh

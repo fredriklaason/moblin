@@ -3,6 +3,8 @@ import json
 import subprocess
 import time
 
+from switcher import recovery_switches
+
 
 class Disconnect(RuntimeError):
     pass
@@ -206,10 +208,19 @@ def finish(args, profiles, report, lines):
             sessions.append({})
         status = event.get("reason", event["status"])
         lines.append(f"- {event['folder']} from {event['start_s']} to {event['end_s']} s — {status}")
+        if "arrival_bytes_per_second" in event and "first_frame" in event and "analysis_error" not in event:
+            seconds = (args.seconds * 30 - event["first_frame"]) // 30
+            if seconds > 0:
+                switches = recovery_switches(event["arrival_bytes_per_second"], seconds, event["first_frame"], sessions[-1])
+                event["switcher"] = switches
+                clips = switches["policies"][-1]["clips_s"]
+                lines.append(f"  - Simulated clips for {clips} of {seconds} complete seconds after first delivery "
+                             "(cut below 800 kbps for 1 s, return at 2000 kbps for 3 s).")
         if replay := event.get("paced_replay_stats"):
             if replay["planned"]:
                 lines.append(f"  - Paced replay queued {replay['released']} of {replay['planned']} candidates. "
-                             f"{replay['expired']} expired, {replay['skipped']} skipped, {replay['cancelled']} cancelled.")
+                             f"{replay['expired']} expired, {replay['skipped']} skipped, {replay['cancelled']} cancelled, "
+                             f"{replay.get('withheld', 0)} withheld for capacity.")
         if "verified_video_keyframes" in event:
             lines.append(f"  - {len(event['keyframe_requests'])} recovery requests. "
                          f"{len(event['verified_video_keyframes'])} of {len(event['keyframes'])} encoded "

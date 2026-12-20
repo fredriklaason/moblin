@@ -237,6 +237,52 @@ struct SrtReplayStats: Equatable {
     var expired = 0
     var skipped = 0
     var cancelled = 0
+    var withheld = 0
+}
+
+struct SrtRttFloor {
+    private var floorUs: UInt32 = 0
+    private var nextFloorUs: UInt32 = 0
+    private var windowStart = ContinuousClock.now
+
+    var valueUs: UInt32 {
+        floorUs
+    }
+
+    mutating func update(rttUs: UInt32, now: ContinuousClock.Instant) {
+        guard rttUs > 0 else {
+            return
+        }
+        floorUs = floorUs == 0 ? rttUs : min(floorUs, rttUs)
+        nextFloorUs = nextFloorUs == 0 ? rttUs : min(nextFloorUs, rttUs)
+        if windowStart.duration(to: now) >= .seconds(10) {
+            floorUs = nextFloorUs
+            nextFloorUs = rttUs
+            self.windowStart = now
+        }
+    }
+}
+
+enum SrtReplayCapacity {
+    static let minimumAckShare = 0.9
+    static let maximumQueuedAgeUs: Int64 = 20000
+    static let minimumRttInflationUs: Int64 = 40000
+
+    static func hasSpare(offeredPps: Double,
+                         ackedPps: Double,
+                         queuedAgeUs: Int64?,
+                         rttUs: UInt32,
+                         rttFloorUs: UInt32) -> Bool
+    {
+        if let queuedAgeUs, queuedAgeUs >= maximumQueuedAgeUs {
+            return false
+        }
+        guard offeredPps > 0, ackedPps >= minimumAckShare * offeredPps, rttFloorUs > 0, rttUs > 0 else {
+            return false
+        }
+        let inflation = Int64(rttUs) - Int64(rttFloorUs)
+        return inflation < max(minimumRttInflationUs, Int64(rttFloorUs) / 2)
+    }
 }
 
 struct SrtPacedReplay {
@@ -271,6 +317,7 @@ struct SrtPacedReplay {
                           latencyMs: UInt16,
                           retransmitsQueued: Int,
                           queuedAgeUs: Int64?,
+                          spareCapacity: Bool = true,
                           eligible: (UInt32) -> Bool) -> [UInt32]
     {
         guard !pending.isEmpty else {
@@ -285,6 +332,11 @@ struct SrtPacedReplay {
         while let first = pending.first, first.createdAt.duration(to: now).microseconds >= deadline {
             pending.removeFirst()
             stats.expired += 1
+        }
+        guard spareCapacity else {
+            stats.withheld += pending.count
+            pending.removeAll()
+            return []
         }
         guard retransmitsQueued == 0, queuedAgeUs.map({ $0 < max(50000, rtt / 2) }) ?? true else {
             return []
@@ -377,9 +429,7 @@ final class SrtRepairMonitor {
     private var nakLossesWindowStart = ContinuousClock.now
     private var nakLossesInWindow = 0
     private var nakLossesInPreviousWindow = 0
-    private var rttFloorUs: UInt32 = 0
-    private var nextRttFloorUs: UInt32 = 0
-    private var rttFloorWindowStart = ContinuousClock.now
+    private var rttFloor = SrtRttFloor()
 
     init(base: SrtRepairPolicy) {
         policy = SrtCongestionAwareRepairPolicy(base: base)
@@ -400,7 +450,7 @@ final class SrtRepairMonitor {
                                        sinceProbeUs: latestRepairProbeTime?.duration(to: now).microseconds,
                                        recentNakLosses: recentNakLosses(now: now),
                                        queuedAgeUs: queuedAgeUs,
-                                       rttFloorUs: rttFloorUs)
+                                       rttFloorUs: rttFloor.valueUs)
         switch policy.decide(ageUs: ageUs, sinceRetryUs: sinceRetryUs, rttUs: rttUs, signals: signals) {
         case .repair:
             probes += 1
@@ -439,20 +489,7 @@ final class SrtRepairMonitor {
     }
 
     func updateRttFloor(rttUs: UInt32, now: ContinuousClock.Instant) {
-        guard rttUs > 0 else {
-            return
-        }
-        if rttFloorUs == 0 || rttUs < rttFloorUs {
-            rttFloorUs = rttUs
-        }
-        if nextRttFloorUs == 0 || rttUs < nextRttFloorUs {
-            nextRttFloorUs = rttUs
-        }
-        if rttFloorWindowStart.duration(to: now) >= .seconds(10) {
-            rttFloorUs = nextRttFloorUs
-            nextRttFloorUs = rttUs
-            rttFloorWindowStart = now
-        }
+        rttFloor.update(rttUs: rttUs, now: now)
     }
 }
 
@@ -465,6 +502,8 @@ class SrtSender: @unchecked Sendable {
     private var registrationRepair = SrtRegistrationRepair()
     private var pacedReplay = SrtPacedReplay()
     private let bandwidthAware: Bool
+    private let capacityReplay: Bool
+    private var replayRttFloor = SrtRttFloor()
     private var ackRate = SrtAckRate()
     var replayStats: SrtReplayStats { pacedReplay.stats }
     private let repairPolicy: SrtRepairPolicy?
@@ -506,10 +545,12 @@ class SrtSender: @unchecked Sendable {
          repairStalls: Bool = false,
          congestionAwareRepair: Bool = false,
          retryHandshake: Bool = false,
-         bandwidthAware: Bool = false)
+         bandwidthAware: Bool = false,
+         capacityReplay: Bool = false)
     {
+        self.capacityReplay = capacityReplay
         self.retryHandshake = retryHandshake
-        self.bandwidthAware = bandwidthAware
+        self.bandwidthAware = bandwidthAware || capacityReplay
         let repairPolicy = repairStalls ? SrtRepairPolicy(latencyMs: latency) : nil
         self.repairPolicy = repairPolicy
         if let repairPolicy, congestionAwareRepair {
@@ -625,12 +666,20 @@ class SrtSender: @unchecked Sendable {
     }
 
     private func releaseReplay(now: ContinuousClock.Instant) {
+        let offeredPps = observedPacketRate()
+        let queuedAgeUs = packetsToSend.first?.createdAt.duration(to: now).microseconds
+        let spareCapacity = !capacityReplay || SrtReplayCapacity.hasSpare(offeredPps: offeredPps,
+                                                                          ackedPps: ackRate.packetsPerSecond,
+                                                                          queuedAgeUs: queuedAgeUs,
+                                                                          rttUs: rttUs,
+                                                                          rttFloorUs: replayRttFloor.valueUs)
         let released = pacedReplay.release(now: now,
-                                           ratePps: min(observedPacketRate(), ackRate.packetsPerSecond),
+                                           ratePps: min(offeredPps, ackRate.packetsPerSecond),
                                            rttUs: rttUs,
                                            latencyMs: latency,
                                            retransmitsQueued: numberOfPacketsToRetransmit(),
-                                           queuedAgeUs: packetsToSend.first?.createdAt.duration(to: now).microseconds)
+                                           queuedAgeUs: queuedAgeUs,
+                                           spareCapacity: spareCapacity)
         {
             guard let packet = packetsInFlightBySequenceNumber[$0] else { return false }
             return packet.retransmittedAt == nil
@@ -973,6 +1022,9 @@ class SrtSender: @unchecked Sendable {
         if commonHeader.typeSpecificInformation != 0 {
             rttUs = try reader.readUInt32()
             repairMonitor?.updateRttFloor(rttUs: rttUs, now: now)
+            if capacityReplay, ackRate.packetsPerSecond > 0 {
+                replayRttFloor.update(rttUs: rttUs, now: now)
+            }
             updateSendRate(now: now)
             updatePerformanceData()
             ackAckPacket.update(ackNumber: commonHeader.typeSpecificInformation, timestamp: clock.timestamp())

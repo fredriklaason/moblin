@@ -28,6 +28,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private var adaptive: AdaptiveController?
     private var blend: BlendController?
     private var hybrid: HybridController?
+    private var rebound: ReboundController?
     private var ticks = 0
     private var handshakeMs = 0.0
 
@@ -51,6 +52,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             }
         } else if mode == "fight" || mode == "calibrated" {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
+        } else if mode == "rebound" {
+            rebound = ReboundController(target: target, latencyMs: self.latency)
         } else if mode == "belabox" {
             algorithm = AdaptiveBitrateSrtBelabox(targetBitrate: target, delegate: self)
         } else if ["adaptive", "early", "recovery", "roam", "ladder", "survival"].contains(mode) {
@@ -91,18 +94,29 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     private func startController(client: SrtlaClient, stream: Stream) {
-        let interval = mode == "fight" || mode == "calibrated" ? 0.2 : 0.02
+        let interval = ["fight", "calibrated", "rebound"].contains(mode) ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
-            self.updateController(client: client, stats: stream.stats(), interval: interval)
+            self.updateController(client: client, stats: stream.stats(), interval: interval,
+                                  pendingMs: self.rebound == nil ? 0 : stream.pendingMs())
         }
     }
 
-    private func updateController(client: SrtlaClient, stats: SrtPerformanceData, interval: Double) {
+    private func updateController(client: SrtlaClient, stats: SrtPerformanceData, interval: Double,
+                                  pendingMs: Int64 = 0) {
         if ticks % Int(1 / interval) == 0 {
             let total = client.getTotalByteCount()
             transport = Int64(Double(transport) * 0.7 + Double(8 * (total - bytes)) * 0.3)
             bytes = total
+        }
+        if let rebound {
+            let bitrate = rebound.update(ReboundSample(
+                rttMs: ReboundController.sampleRtt(stats.msRtt, tick: ticks), pendingMs: pendingMs, retransmitted: stats.pktRetransTotal,
+                dropped: stats.pktSndDropTotal, sendMbps: stats.mbpsSendRate,
+                transportBps: ticks > Int(1 / interval) ? transport : nil
+            ))
+            requestWord.mutate { $0 = VideoTier.full.request(bitrate: UInt32(min(Int64(target), bitrate))) }
+            return
         }
         let rtt = mode == "calibrated"
             ? HandshakeRtt.sample(reported: stats.msRtt, handshakeMs: handshakeMs, tick: ticks)
