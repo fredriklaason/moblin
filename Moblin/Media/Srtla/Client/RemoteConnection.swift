@@ -27,6 +27,7 @@ private let windowIncrement = 30
 protocol RemoteConnectionDelegate: AnyObject {
     func remoteConnectionOnSocketConnected(connection: RemoteConnection)
     func remoteConnectionOnRegNgp(connection: RemoteConnection)
+    func remoteConnectionOnRegErr(connection: RemoteConnection)
     func remoteConnectionOnReg2(groupId: Data)
     func remoteConnectionOnRegistered()
     func remoteConnectionPacketHandler(packet: Data)
@@ -84,8 +85,97 @@ struct SrtlaRegistrationRefresh {
     }
 }
 
+struct SrtlaRegistrationStatus {
+    private var awaitingReply = false
+    private(set) var rejected = false
+
+    mutating func request() {
+        awaitingReply = true
+    }
+
+    mutating func confirm() {
+        awaitingReply = false
+        rejected = false
+    }
+
+    mutating func reject() -> Bool {
+        guard awaitingReply else {
+            return false
+        }
+        awaitingReply = false
+        rejected = true
+        return true
+    }
+}
+
+struct SrtlaAdaptiveRegistrationRefresh {
+    private var last: ContinuousClock.Instant?
+    private var episode: ContinuousClock.Instant?
+    private var level = 0
+    private let maximumLevel = 5
+    private let maximumInterval = 4000
+    private let flapWindow = Duration.seconds(10)
+    private let minimumWakeup = Duration.milliseconds(250)
+    private let idleWakeup = Duration.milliseconds(500)
+
+    func silence(rtt: Int, pending: Bool) -> Duration {
+        if pending {
+            .milliseconds(max(250, 2 * rtt + 50))
+        } else {
+            .milliseconds(max(1500, 1000 + 2 * rtt))
+        }
+    }
+
+    func interval(rtt: Int) -> Duration {
+        guard level > 0 else {
+            return .zero
+        }
+        let base = max(300, 2 * rtt)
+        return .milliseconds(min(maximumInterval, base << (level - 1)))
+    }
+
+    mutating func shouldSend(now: ContinuousClock.Instant, received: ContinuousClock.Instant,
+                             rtt: Int, pending: Bool) -> Bool
+    {
+        if episode != received {
+            episode = received
+            if let last, last.duration(to: now) < flapWindow {
+                level = max(level - 1, 0)
+            } else {
+                level = 0
+            }
+        }
+        guard received.duration(to: now) >= silence(rtt: rtt, pending: pending) else {
+            return false
+        }
+        if let last, level > 0, last.duration(to: now) < interval(rtt: rtt) {
+            return false
+        }
+        last = now
+        level = min(level + 1, maximumLevel)
+        return true
+    }
+
+    func nextCheck(now: ContinuousClock.Instant, received: ContinuousClock.Instant,
+                   rtt: Int, pending: Bool) -> Duration
+    {
+        var deadline = received + silence(rtt: rtt, pending: pending)
+        if let last, level > 0, episode == received {
+            deadline = max(deadline, last + interval(rtt: rtt))
+        }
+        var delay = now.duration(to: deadline)
+        if !pending {
+            delay = min(delay, idleWakeup)
+        }
+        return max(delay, minimumWakeup)
+    }
+}
+
 class RemoteConnection: @unchecked Sendable {
     var refreshRegistration = false
+    var adaptiveRegistration = false
+    private var registrationStatus = SrtlaRegistrationStatus()
+    private var adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh()
     private var refreshTimer: SimpleTimer?
     private var refresh = SrtlaRegistrationRefresh()
     var health: SrtlaLinkHealth?
@@ -206,8 +296,12 @@ class RemoteConnection: @unchecked Sendable {
         state = .idle
     }
 
+    var isRegistered: Bool {
+        state == .registered
+    }
+
     func score() -> Int {
-        guard state == .registered else {
+        guard isRegistered, !adaptiveRegistration || !registrationStatus.rejected else {
             return -1
         }
         if type == nil {
@@ -262,9 +356,11 @@ class RemoteConnection: @unchecked Sendable {
         }
     }
 
-    func sendSrtlaReg1() {
+    func sendSrtlaReg1(retry: Bool = false) {
         logger.debug("srtla: \(typeString): Sending reg 1 (create group)")
-        groupId = Data.random(length: 256)
+        if !retry {
+            groupId = Data.random(length: 256)
+        }
         var packet = createSrtlaPacket(type: .reg1, length: srtControlTypeSize + groupId.count)
         packet[srtControlTypeSize...] = groupId
         sendPacket(packet: packet)
@@ -340,6 +436,7 @@ class RemoteConnection: @unchecked Sendable {
                 self.reconnect(reason: "Connection timeout")
             }
             latestReceivedTime = .now
+            registrationStatus.confirm()
             packetsInFlight.removeAll()
             totalDataSentByteCount = 0
             windowSize = windowDefault * windowMultiply
@@ -432,7 +529,7 @@ class RemoteConnection: @unchecked Sendable {
     private func startRegistration() {
         sendSrtlaReg2()
         state = .waitForRegisterResponse
-        if health != nil {
+        if health != nil || adaptiveRegistration {
             keepaliveTimer.startPeriodic(interval: 0.5) { [weak self] in
                 guard let self, self.state == .waitForRegisterResponse else {
                     return
@@ -443,6 +540,9 @@ class RemoteConnection: @unchecked Sendable {
     }
 
     private func sendSrtlaReg2() {
+        if hasFullGroupId {
+            registrationStatus.request()
+        }
         logger.debug("srtla: \(typeString): Sending reg 2 (register connection)")
         var packet = createSrtlaPacket(type: .reg2, length: srtControlTypeSize + groupId.count)
         packet[srtControlTypeSize...] = groupId
@@ -487,6 +587,7 @@ class RemoteConnection: @unchecked Sendable {
         guard packet.count >= 8, (packet.count % 4) == 0 else {
             return
         }
+        registrationStatus.confirm()
         health?.confirm(now: .now)
         for offset in stride(from: 4, to: packet.count, by: 4) {
             delegate?.remoteConnectionOnSrtlaAck(sn: packet.getUInt32Be(offset: offset))
@@ -512,6 +613,11 @@ class RemoteConnection: @unchecked Sendable {
 
     private func handleSrtlaReg3() {
         logger.debug("srtla: \(typeString): Got reg 3 (connection registered)")
+        registrationStatus.confirm()
+        if state == .registered {
+            delegate?.remoteConnectionOnRegistered()
+            return
+        }
         guard state == .waitForRegisterResponse else {
             return
         }
@@ -519,7 +625,11 @@ class RemoteConnection: @unchecked Sendable {
         health?.confirm(now: .now)
         delegate?.remoteConnectionOnRegistered()
         connectTimer.stop()
-        if refreshRegistration {
+        if adaptiveRegistration {
+            adaptiveRefresh = SrtlaAdaptiveRegistrationRefresh()
+            refreshTimer = SimpleTimer(queue: srtlaClientQueue)
+            scheduleAdaptiveRefresh()
+        } else if refreshRegistration {
             refresh = SrtlaRegistrationRefresh()
             refreshTimer = SimpleTimer(queue: srtlaClientQueue)
             refreshTimer?.startPeriodic(interval: 0.25) { [weak self] in
@@ -541,8 +651,27 @@ class RemoteConnection: @unchecked Sendable {
         }
     }
 
+    private func scheduleAdaptiveRefresh() {
+        let delay = adaptiveRefresh.nextCheck(now: .now, received: latestReceivedTime,
+                                              rtt: rtt, pending: !packetsInFlight.isEmpty)
+        refreshTimer?.startSingleShot(timeout: Double(delay.milliseconds) / 1000) { [weak self] in
+            guard let self, self.state == .registered else {
+                return
+            }
+            if self.hasFullGroupId,
+               self.adaptiveRefresh.shouldSend(now: .now, received: self.latestReceivedTime,
+                                               rtt: self.rtt,
+                                               pending: !self.packetsInFlight.isEmpty)
+            {
+                self.sendSrtlaReg2()
+            }
+            self.scheduleAdaptiveRefresh()
+        }
+    }
+
     private func handleSrtlaRegErr() {
         logger.debug("srtla: \(typeString): Register error")
+        delegate?.remoteConnectionOnRegErr(connection: self)
     }
 
     private func handleSrtlaRegNgp() {
@@ -567,10 +696,14 @@ class RemoteConnection: @unchecked Sendable {
         case .reg3:
             handleSrtlaReg3()
         case .regErr:
+            _ = registrationStatus.reject()
             handleSrtlaRegErr()
         case .regNgp:
-            handleSrtlaRegNgp()
+            if !hasFullGroupId || registrationStatus.reject() {
+                handleSrtlaRegNgp()
+            }
         case .regNak:
+            _ = registrationStatus.reject()
             handleSrtlaRegNak()
         }
     }
@@ -593,8 +726,12 @@ class RemoteConnection: @unchecked Sendable {
     private func handleControlPacket(packet: Data) {
         let type = getSrtControlPacketType(packet: packet)
         if let type = SrtlaPacketType(rawValue: type) {
+            if !adaptiveRegistration || (type != .regNgp && type != .regErr && type != .regNak) {
+                latestReceivedTime = .now
+            }
             handleSrtlaControlPacket(type: type, packet: packet)
         } else {
+            latestReceivedTime = .now
             if let type = SrtPacketType(rawValue: type) {
                 guard handleSrtControlPacket(type: type, packet: packet) else {
                     return
@@ -613,8 +750,8 @@ class RemoteConnection: @unchecked Sendable {
             logger.info("srtla: \(typeString): Packet too short (\(packet.count) bytes.")
             return
         }
-        latestReceivedTime = .now
         if isSrtDataPacket(packet: packet) {
+            latestReceivedTime = .now
             handleDataPacket(packet: packet)
         } else {
             handleControlPacket(packet: packet)

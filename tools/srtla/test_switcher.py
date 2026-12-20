@@ -82,6 +82,15 @@ class MatchedRunsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Different source, route or settings"):
             match_runs([a, b])
 
+    def test_recovery_flags_identify_distinct_policies(self):
+        a = self.capture("a", "fight", 7)
+        b = self.capture("b", "fight", 7)
+        config = b / "report.json"
+        report = json.loads(config.read_text())
+        report.update(adaptive_registration=True, retry_handshake=True, recover_group=True)
+        config.write_text(json.dumps(report))
+        self.assertEqual(match_runs([a, b])[str(b)], ("repair+adaptive-reg+retry-handshake+recover-group", "fight"))
+
     def test_refuses_unpaired_seeds(self):
         with self.assertRaisesRegex(ValueError, "same seeds"):
             match_runs([self.capture("a", "fight", 7), self.capture("b", "recovery", 19)])

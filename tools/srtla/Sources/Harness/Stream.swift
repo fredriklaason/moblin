@@ -23,7 +23,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         srtlaImplementation: implementation,
         preferResponsiveLinks: ["failover", "retry", "repair", "guarded"].contains(mode),
         preferAlternateRetransmissions: ["retry", "repair", "guarded"].contains(mode),
-        refreshRegistration: ProcessInfo.processInfo.environment["HARNESS_REFRESH"] == "1"
+        refreshRegistration: ProcessInfo.processInfo.environment["HARNESS_REFRESH"] == "1",
+        recoverGroup: ProcessInfo.processInfo.environment["HARNESS_GROUP"] == "1",
+        adaptiveRegistration: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_REG"] == "1"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
@@ -34,7 +36,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         implementation = mode == "experimental" ? .experimental : .classic
         sender = SrtSender(streamId: nil, latency: latency, experimental: false,
                            repairStalls: ["repair", "guarded"].contains(mode),
-                           congestionAwareRepair: mode == "guarded")
+                           congestionAwareRepair: mode == "guarded",
+                           retryHandshake: ProcessInfo.processInfo.environment["HARNESS_HANDSHAKE"] == "1")
         sender.delegate = self
     }
 

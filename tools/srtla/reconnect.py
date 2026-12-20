@@ -33,6 +33,8 @@ def recover(args, profiles, report, lines, transport):
     attempts = []
     delay = 5 if args.retry_delay is None else args.retry_delay
     report.pop("results", None)
+    args.pending_drops = list(report.get("drop_setup", []))
+    args.expired_at = None
     args.epoch = time.monotonic()
     report.update(retry_delay=delay, attempts=attempts, epoch=args.epoch)
     while time.monotonic() - args.epoch < args.seconds:
@@ -45,15 +47,19 @@ def recover(args, profiles, report, lines, transport):
             event.update(status="drained", sent=result["sent"], received=result["received"])
         except Disconnect as exc:
             event.update(status="disconnected", reason=str(exc))
+            if hasattr(exc, "path"):
+                event.update(path_probe=exc.path, disconnected_s=round(exc.at, 4))
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
             event.update(status="error", reason=str(exc))
         event["end_s"] = round(time.monotonic() - args.epoch, 3)
         if args.rebind and (folder / "rebind.json").exists():
             event["rebind"] = json.loads((folder / "rebind.json").read_text())["events"]
         print(event["folder"], event["status"], event["end_s"], event.get("reason", ""), flush=True)
-        if event["status"] != "disconnected" or event["end_s"] + delay >= args.seconds:
+        pause = 0 if "path_probe" in event else delay
+        if event["status"] != "disconnected" or event["end_s"] + pause >= args.seconds:
             break
-        time.sleep(delay)
+        time.sleep(pause)
+    report.update(pending_drops=args.pending_drops, expired_at=args.expired_at)
     finish(args, profiles, report, lines)
     return int(not report["recovered"])
 
@@ -159,10 +165,15 @@ def finish(args, profiles, report, lines):
         lines.append(f"- All uplinks lost at {down} s, restored at {up} s. " +
                      (f"Verified A/V returned after {delay} s." if delay is not None else "No verified return."))
     tail = sustained(sessions[-1], max(0, args.seconds - 2), args.seconds) if sessions else None
-    recovered = bool(attempts and attempts[-1]["status"] == "drained" and tail is not None
+    exercised = not report.get("pending_drops") and (
+        report.get("expire_group") is None or report["expired_at"] is not None)
+    if not exercised:
+        lines.append("- Requested setup loss or group expiry did not occur.")
+    recovered = bool(exercised and attempts and attempts[-1]["status"] == "drained" and tail is not None
                      and all(e["av_s"] is not None for e in events))
     report.update(recoveries=events, recovered=recovered)
-    lines.append(f"- Recovery check {'PASS' if recovered else 'FAIL'}, retry delay {report['retry_delay']} s")
+    policy = "receiver probes" if report.get("smart_reconnect") else f"retry delay {report['retry_delay']} s"
+    lines.append(f"- Recovery check {'PASS' if recovered else 'FAIL'}, {policy}")
     (args.out / "recovery.json").write_text(json.dumps(report, indent=2) + "\n")
     (args.out / "summary.md").write_text("\n".join(lines) + "\n")
     print(*lines[-len(events)-1:], sep="\n", flush=True)

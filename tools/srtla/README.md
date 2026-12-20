@@ -522,6 +522,56 @@ DNS, physical radios, background suspension and encoder thermals still
 need device validation. The seeded distribution deliberately
 overrepresents faults and cannot estimate their frequency in the field.
 
+### Short setup and receiver failure experiments
+
+```sh
+cd tools/srtla
+head -4 routes/dead-zone.csv > /tmp/healthy.csv
+./harness.py --trace /tmp/healthy.csv --seconds 14 --reconnect --abr fight \
+    --receiver belabox-patched --drop-setup conclusion-reply --retry-handshake \
+    --out /tmp/handshake
+./harness.py --trace /tmp/healthy.csv --seconds 17 --reconnect --abr fight \
+    --receiver belabox-patched --expire-group 3.5 --adaptive-registration \
+    --recover-group --smart-reconnect --out /tmp/expired
+```
+
+All policies are opt-in. Repeat the first example without `--retry-handshake`
+for a control. For the second, keep adaptive registration on both sides
+and remove `--recover-group` and `--smart-reconnect` from the control.
+Use separate output directories and the same `--reference` for comparisons.
+
+- Each `--drop-setup` consumes one otherwise forwarded packet across all
+  attempts. Choose `probe`, `no-group`, `create`, `created`, `join`, `joined`,
+  `induction`, `induction-reply`, `conclusion` or `conclusion-reply`. Repeat
+  the flag to drop successive packets. Each attempt logs direction, link,
+  message and loss reason in `setup.csv`. An unused injection fails the check.
+- `--retry-handshake` resends the current SRT handshake after 250 ms, then
+  500 ms, then once per second within the existing connect timeout.
+- `--adaptive-registration` replaces fixed refresh. Outstanding packets
+  trigger a probe after at least 250 ms of silence and twice RTT plus 50 ms.
+  Idle paths wait at least 1.5 s. Retries back off to four seconds. A rejected
+  refresh removes that path from media scheduling until confirmation.
+  Startup also retries probes, joins and one group creation on its original
+  socket. If BELABOX has already allocated the group and rejects that retry,
+  the attempt ends early so the supervisor can reconnect with fresh sockets.
+- `--expire-group SECOND` switches all paths to a second BELABOX process
+  with empty state behind the same relay. This models receiver state loss
+  independently of its timeout. Add `--expire-link wifi` to route only Wi-Fi
+  to that process while cellular paths keep the original group. This variant
+  requires a named trace link and excludes `--rebind`. The check fails if
+  the switch never occurred after a successful registration.
+- `--recover-group` ends the attempt early when all enabled registered
+  paths report an unknown group within ten seconds. It ignores the first
+  two seconds and clears evidence on registration or SRTLA acknowledgments.
+  It enables adaptive registration unless fixed refresh was selected.
+- `--smart-reconnect` replaces the fixed wait with random-group registration
+  probes to the local BELABOX receiver. A no-group reply through both
+  simulated directions permits a new attempt. Probes start immediately,
+  then after 250 ms, 500 ms and every second up to a five-second fallback.
+  The supervisor records the responding link, probe count and wait in
+  `recovery.json`. This policy runs in the harness only. A successful
+  probe establishes control connectivity and says little about capacity.
+
 ## Long runs
 
 ```sh

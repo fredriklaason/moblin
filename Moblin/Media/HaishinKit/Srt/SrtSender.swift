@@ -174,6 +174,17 @@ private enum HandshakeType: UInt32 {
     case induction = 0x0000_0001
 }
 
+struct SrtHandshakeRetryPolicy {
+    static let maximumAttempts = 8
+
+    static func delay(attempt: Int) -> Double? {
+        guard attempt < maximumAttempts else {
+            return nil
+        }
+        return min(0.25 * Double(1 << min(attempt, 2)), 1)
+    }
+}
+
 struct SrtRepairPolicy {
     let latencyMs: UInt16
 
@@ -360,13 +371,20 @@ class SrtSender: @unchecked Sendable {
     private let packetsToSendDropThreshold: ContinuousClock.Duration
     private var clock = SrtClock()
     private let connectTimer = SimpleTimer(queue: srtlaClientQueue)
+    private let retryHandshake: Bool
+    private let handshakeRetryTimer = SimpleTimer(queue: srtlaClientQueue)
+    private var handshakePacket: Data?
+    private var handshakeAttempt = 0
+    private(set) var handshakeRetries = 0
 
     init(streamId: String?,
          latency: UInt16,
          experimental: Bool,
          repairStalls: Bool = false,
-         congestionAwareRepair: Bool = false)
+         congestionAwareRepair: Bool = false,
+         retryHandshake: Bool = false)
     {
+        self.retryHandshake = retryHandshake
         let repairPolicy = repairStalls ? SrtRepairPolicy(latencyMs: latency) : nil
         self.repairPolicy = repairPolicy
         if let repairPolicy, congestionAwareRepair {
@@ -392,7 +410,7 @@ class SrtSender: @unchecked Sendable {
             clock = SrtClock()
             latestReceivedPacketTime = .now
             setState(state: .connecting)
-            outputPacket(packet: createInductionHandshakePacket())
+            sendHandshake(packet: createInductionHandshakePacket())
             connectTimer.startSingleShot(timeout: 5) { [weak self] in
                 self?.handleConnectTimeout()
             }
@@ -495,6 +513,7 @@ class SrtSender: @unchecked Sendable {
             return
         }
         connectTimer.stop()
+        stopHandshakeRetries()
         setState(state: .disconnected)
         delegate?.srtSenderDisconnected()
     }
@@ -691,17 +710,59 @@ class SrtSender: @unchecked Sendable {
     }
 
     private func handleHandshakeInduction(peerSocketId: UInt32, synCookie: UInt32) {
-        outputPacket(packet: createConclusionHandshakePacket(
+        if retryHandshake, state != .connecting {
+            return
+        }
+        sendHandshake(packet: createConclusionHandshakePacket(
             peerSocketId: peerSocketId,
             synCookie: synCookie
         ))
     }
 
+    private func sendHandshake(packet: Data) {
+        outputPacket(packet: packet)
+        guard retryHandshake else {
+            return
+        }
+        handshakePacket = packet
+        handshakeAttempt = 0
+        scheduleHandshakeRetry()
+    }
+
+    private func scheduleHandshakeRetry() {
+        guard let delay = SrtHandshakeRetryPolicy.delay(attempt: handshakeAttempt) else {
+            handshakeRetryTimer.stop()
+            return
+        }
+        handshakeRetryTimer.startSingleShot(timeout: delay) { [weak self] in
+            self?.handleHandshakeRetryTimeout()
+        }
+    }
+
+    private func handleHandshakeRetryTimeout() {
+        guard state == .connecting, let handshakePacket else {
+            return
+        }
+        handshakeAttempt += 1
+        handshakeRetries += 1
+        outputPacket(packet: handshakePacket)
+        scheduleHandshakeRetry()
+    }
+
+    private func stopHandshakeRetries() {
+        handshakeRetryTimer.stop()
+        handshakePacket = nil
+    }
+
     private func handleHandshakeConclusion(peerSocketId: UInt32) {
+        if retryHandshake, state != .connecting {
+            return
+        }
         peerDestinationSrtSocketId = peerSocketId
         ackAckPacket.update(destinationSocketId: peerSocketId)
         keepAlivePacket.update(destinationSocketId: peerSocketId)
         connectTimer.stop()
+        stopHandshakeRetries()
         setState(state: .connected)
         delegate?.srtSenderConnected()
     }

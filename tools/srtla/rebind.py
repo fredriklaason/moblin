@@ -125,6 +125,11 @@ class Rebinder:
         self.selector.register(sock, selectors.EVENT_READ, i)
         return sock
 
+    def change_server(self, server):
+        self.server = server
+        for sock in self.current:
+            sock.connect(server)
+
     def elapsed(self):
         return None if self.start is None else round(self.clock() - self.start, 3)
 

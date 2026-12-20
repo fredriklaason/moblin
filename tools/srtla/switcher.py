@@ -111,6 +111,10 @@ def match_runs(runs):
         route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
+        for key, label in (("adaptive_registration", "adaptive-reg"), ("retry_handshake", "retry-handshake"),
+                           ("recover_group", "recover-group")):
+            if report.get(key):
+                mode += "+" + label
         policy = mode, report["abr"]
         common = tuple(report[k] for k in ("seconds", "latency_ms", "receiver", "video_kbps", "source_sha256"))
         signature = common, report.get("rebind"), hashlib.sha256(route).digest()

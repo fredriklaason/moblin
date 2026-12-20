@@ -29,11 +29,73 @@ class SrtlaNetworkInterfaces {
 
 let srtlaClientQueue = DispatchQueue(label: "com.eerimoq.srtla-client")
 
+let srtlaGroupExpiredMessage = "SRTLA group expired"
+
+struct SrtlaGroupExpiry<Path: Hashable> {
+    private let settleTime = Duration.seconds(2)
+    private let window = Duration.seconds(10)
+    private var established: ContinuousClock.Instant?
+    private var rejections: [Path: ContinuousClock.Instant] = [:]
+
+    mutating func establish(now: ContinuousClock.Instant) {
+        established = now
+        rejections.removeAll()
+    }
+
+    mutating func confirm() {
+        rejections.removeAll()
+    }
+
+    mutating func reset() {
+        established = nil
+        rejections.removeAll()
+    }
+
+    mutating func reject(path: Path, now: ContinuousClock.Instant, registered: [Path]) -> Bool {
+        guard let established, established.duration(to: now) >= settleTime else {
+            return false
+        }
+        rejections = rejections.filter { $0.value.duration(to: now) < window }
+        rejections[path] = now
+        return !registered.isEmpty && registered.allSatisfy { rejections[$0] != nil }
+    }
+}
+
+struct SrtlaGroupCreationRetry {
+    private let maximumAttempts: Int
+    private let initialDelay: Double
+    private let maximumDelay = 2.0
+    private(set) var attempts = 1
+
+    init(maximumAttempts: Int, initialDelay: Double) {
+        self.maximumAttempts = maximumAttempts
+        self.initialDelay = initialDelay
+    }
+
+    func delay() -> Double {
+        min(initialDelay * Double(1 << min(attempts - 1, 8)), maximumDelay)
+    }
+
+    mutating func attempt() -> Bool {
+        guard attempts < maximumAttempts else {
+            return false
+        }
+        attempts += 1
+        return true
+    }
+}
+
 class SrtlaClient: NSObject, @unchecked Sendable {
     private var remoteConnections: [RemoteConnection] = []
     private var localListener: LocalListener?
     private weak let delegate: (any SrtlaDelegate)?
     private let refreshRegistration: Bool
+    private let recoverGroup: Bool
+    private let adaptiveRegistration: Bool
+    private var groupExpiry = SrtlaGroupExpiry<ObjectIdentifier>()
+    private var registrationRetry = SrtlaGroupCreationRetry(maximumAttempts: 1, initialDelay: 1)
+    private var registrationTimer = SimpleTimer(queue: srtlaClientQueue)
+    private var probedConnections: [RemoteConnection] = []
     private let preferResponsiveLinks: Bool
     private let preferAlternateRetransmissions: Bool
     private var lostPaths: SrtlaLostPathCache?
@@ -42,6 +104,9 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private var state: State = .idle {
         didSet {
             logger.debug("srtla: State \(oldValue) -> \(state)")
+            if recoverGroup, state == .running, oldValue != .running {
+                groupExpiry.establish(now: .now)
+            }
         }
     }
 
@@ -71,10 +136,14 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         srtlaImplementation: SettingsStreamSrtlaImplementation,
         preferResponsiveLinks: Bool = false,
         preferAlternateRetransmissions: Bool = false,
-        refreshRegistration: Bool = false
+        refreshRegistration: Bool = false,
+        recoverGroup: Bool = false,
+        adaptiveRegistration: Bool = false
     ) {
         self.delegate = delegate
         self.refreshRegistration = refreshRegistration && !passThrough
+        self.recoverGroup = recoverGroup && !passThrough
+        self.adaptiveRegistration = adaptiveRegistration && !passThrough
         self.preferResponsiveLinks = preferResponsiveLinks
         self.preferAlternateRetransmissions = preferAlternateRetransmissions && !passThrough
         self.passThrough = passThrough
@@ -130,6 +199,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
             self.totalByteCount = 0
             self.srtAckDeduplicator = .init()
             self.lostPaths = self.preferAlternateRetransmissions ? .init() : nil
+            self.groupExpiry.reset()
+            self.stopRegistrationRetry()
             self.host = host
             self.port = port
             logger.info("srtla: Using destination address \(host) and port \(port)")
@@ -154,6 +225,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
                 self.stopRemote(connection: connection)
             }
             self.remoteConnections = []
+            self.stopRegistrationRetry()
+            self.groupExpiry.reset()
             self.stopListener()
             self.cancelConnectTimer()
             self.state = .idle
@@ -372,6 +445,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
             connection.health = SrtlaLinkHealth(now: .now)
         }
         connection.refreshRegistration = refreshRegistration
+        connection.adaptiveRegistration = adaptiveRegistration
         connection.delegate = self
         connection.start(host: host, port: port)
     }
@@ -440,6 +514,69 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         state = .idle
     }
 
+    private func stopRegistrationRetry() {
+        registrationTimer.stop()
+        probedConnections.removeAll()
+    }
+
+    private func registrationCandidate() -> RemoteConnection? {
+        let candidates = probedConnections.filter { connection in
+            remoteConnections.contains { $0 === connection }
+        }
+        guard !candidates.isEmpty else {
+            return nil
+        }
+        return candidates[(registrationRetry.attempts - 1) % candidates.count]
+    }
+
+    private func startRegistrationRetry(maximumAttempts: Int, initialDelay: Double) {
+        guard adaptiveRegistration else {
+            return
+        }
+        registrationRetry = SrtlaGroupCreationRetry(maximumAttempts: maximumAttempts,
+                                                    initialDelay: initialDelay)
+        scheduleRegistrationRetry()
+    }
+
+    private func scheduleRegistrationRetry() {
+        let phase = state
+        registrationTimer.startSingleShot(timeout: registrationRetry.delay()) { [weak self] in
+            guard let self, self.state == phase, self.registrationRetry.attempt(),
+                  let connection = self.registrationCandidate()
+            else {
+                return
+            }
+            switch phase {
+            case .waitForProbe:
+                logger.info("srtla: Retrying probe (attempt \(self.registrationRetry.attempts))")
+                connection.probe()
+            case .waitForGroupId:
+                logger.info("srtla: Retrying group creation (attempt \(self.registrationRetry.attempts))")
+                connection.sendSrtlaReg1(retry: true)
+            default:
+                return
+            }
+            self.scheduleRegistrationRetry()
+        }
+    }
+
+    private func handleGroupRejected(connection: RemoteConnection) {
+        guard recoverGroup, groupId != nil, connection.isEnabled(),
+              remoteConnections.contains(where: { $0 === connection })
+        else {
+            return
+        }
+        let registered = remoteConnections
+            .filter { $0.isEnabled() && $0.isRegistered }
+            .map { ObjectIdentifier($0) }
+        guard groupExpiry.reject(path: ObjectIdentifier(connection), now: .now, registered: registered) else {
+            logger.debug("srtla: \(connection.typeString): Group rejected, waiting for other paths")
+            return
+        }
+        logger.info("srtla: Group expired on all active paths")
+        onDisconnected(message: srtlaGroupExpiredMessage)
+    }
+
     private func selectRemoteConnection() -> RemoteConnection? {
         var selectedConnection: RemoteConnection?
         var selectedScore = -1
@@ -489,23 +626,48 @@ extension SrtlaClient: RemoteConnectionDelegate {
         if passThrough {
             startListener()
         } else {
+            if adaptiveRegistration, !probedConnections.contains(where: { $0 === connection }) {
+                probedConnections.append(connection)
+            }
             connection.probe()
+            let first = state != .waitForProbe
             state = .waitForProbe
+            if first {
+                startRegistrationRetry(maximumAttempts: 4, initialDelay: 0.5)
+            }
         }
     }
 
     func remoteConnectionOnRegNgp(connection: RemoteConnection) {
+        if state == .running {
+            handleGroupRejected(connection: connection)
+            return
+        }
         guard state == .waitForProbe else {
             return
         }
         connection.sendSrtlaReg1()
         state = .waitForGroupId
+        if adaptiveRegistration {
+            probedConnections = [connection]
+            startRegistrationRetry(maximumAttempts: 2, initialDelay: 1)
+        }
+    }
+
+    func remoteConnectionOnRegErr(connection: RemoteConnection) {
+        guard adaptiveRegistration, state == .waitForGroupId, registrationRetry.attempts > 1,
+              probedConnections.first === connection
+        else {
+            return
+        }
+        onDisconnected(message: "SRTLA group creation rejected")
     }
 
     func remoteConnectionOnReg2(groupId: Data) {
         guard state == .waitForGroupId else {
             return
         }
+        stopRegistrationRetry()
         self.groupId = groupId
         for connection in remoteConnections {
             connection.register(groupId: groupId)
@@ -514,6 +676,9 @@ extension SrtlaClient: RemoteConnectionDelegate {
     }
 
     func remoteConnectionOnRegistered() {
+        if recoverGroup {
+            groupExpiry.confirm()
+        }
         guard state == .waitForRegistered else {
             return
         }
@@ -549,6 +714,9 @@ extension SrtlaClient: RemoteConnectionDelegate {
     }
 
     func remoteConnectionOnSrtlaAck(sn: UInt32) {
+        if recoverGroup {
+            groupExpiry.confirm()
+        }
         for connection in remoteConnections {
             connection.handleSrtlaAckSn(sn: sn)
         }
