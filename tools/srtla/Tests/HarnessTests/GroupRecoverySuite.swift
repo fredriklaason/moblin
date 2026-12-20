@@ -56,6 +56,30 @@ struct GroupRecoverySuite {
     }
 
     @Test
+    func joiningPathCannotSupplyEvidenceForLaterRejection() {
+        let start = ContinuousClock.now
+        var expiry = SrtlaGroupExpiry<Int>()
+        expiry.establish(now: start)
+        let joining = expiry.reject(path: 2, now: start + .seconds(3), registered: [1])
+        let first = expiry.reject(path: 1, now: start + .seconds(4), registered: [1, 2])
+        let second = expiry.reject(path: 2, now: start + .seconds(5), registered: [1, 2])
+        #expect(!joining)
+        #expect(!first)
+        #expect(second)
+    }
+
+    @Test
+    func removedPathCannotSupplyEvidenceAfterReturning() {
+        let start = ContinuousClock.now
+        var expiry = SrtlaGroupExpiry<Int>()
+        expiry.establish(now: start)
+        _ = expiry.reject(path: 1, now: start + .seconds(3), registered: [1, 2, 3])
+        _ = expiry.reject(path: 2, now: start + .seconds(4), registered: [2, 3])
+        let expired = expiry.reject(path: 3, now: start + .seconds(5), registered: [1, 2, 3])
+        #expect(!expired)
+    }
+
+    @Test
     func oldRejectionsDoNotCombine() {
         let start = ContinuousClock.now
         var expiry = SrtlaGroupExpiry<Int>()

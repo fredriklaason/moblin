@@ -55,9 +55,12 @@ struct SrtlaGroupExpiry<Path: Hashable> {
         guard let established, established.duration(to: now) >= settleTime else {
             return false
         }
-        rejections = rejections.filter { $0.value.duration(to: now) < window }
+        rejections = rejections.filter { registered.contains($0.key) && $0.value.duration(to: now) < window }
+        guard registered.contains(path) else {
+            return false
+        }
         rejections[path] = now
-        return !registered.isEmpty && registered.allSatisfy { rejections[$0] != nil }
+        return registered.allSatisfy { rejections[$0] != nil }
     }
 }
 

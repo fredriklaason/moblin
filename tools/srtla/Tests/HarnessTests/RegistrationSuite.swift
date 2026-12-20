@@ -3,6 +3,32 @@ import Testing
 
 struct RegistrationSuite {
     @Test
+    func conclusionRetryOnlyUsesAnUnretriedInduction() {
+        #expect(HandshakeRtt.sample(reported: 0, handshakeMs: 617, tick: 1, retries: 1, inductionMs: 202) == 202)
+        #expect(HandshakeRtt.sample(reported: 37, handshakeMs: 510, tick: 1, retries: 1, inductionMs: 42) == 37)
+        #expect(HandshakeRtt.sample(reported: 0, handshakeMs: 617, tick: 1, retries: 2) == 0)
+    }
+
+    @Test(arguments: [1, 2, 5])
+    func retryDelayCannotInflateFightRtt(tick: Int) {
+        #expect(HandshakeRtt.sample(reported: 28, handshakeMs: 370, tick: tick, retries: 1) == 28)
+    }
+
+    @Test
+    func firstSampleOnlyUsesAnUnambiguousHandshake() {
+        #expect(HandshakeRtt
+            .sample(reported: 100, handshakeMs: 440, tick: 1, retries: 0, firstOnly: true) == 220)
+        #expect(HandshakeRtt
+            .sample(reported: 100, handshakeMs: 440, tick: 2, retries: 0, firstOnly: true) == 100)
+        #expect(HandshakeRtt
+            .sample(reported: 20, handshakeMs: 540, tick: 1, retries: 1, firstOnly: true) == 20)
+        #expect(HandshakeRtt
+            .sample(reported: 310, handshakeMs: 440, tick: 1, retries: 0, firstOnly: true) == 310)
+        #expect(HandshakeRtt
+            .sample(reported: 20, handshakeMs: 80, tick: 1, retries: 0, firstOnly: true) == 20)
+    }
+
+    @Test
     func rapidRefreshNeedsPendingTrafficOnLongPaths() {
         let policy = SrtlaAdaptiveRegistrationRefresh(rapid: true)
         #expect(policy.silence(rtt: 375, pending: true) == .milliseconds(100))

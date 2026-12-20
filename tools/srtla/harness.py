@@ -35,7 +35,7 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
-ABR_MODES = ("fight", "calibrated", "rebound", "surge", "accelerated", "catchup", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
+ABR_MODES = ("fight", "calibrated", "seeded", "rebound", "surge", "accelerated", "catchup", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
 MODES = ("classic", "experimental", "failover", "retry", "repair", "guarded")
 
 
@@ -408,7 +408,7 @@ def transport(args, scenario, profiles, counts, folder):
         links = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(len(profiles) or 2)]
         for link in links:
             link.bind((HOST, 0))
-        command = [HERE / ".build/release/Harness", source, output, str(args.latency), args.mode,
+        command = [args.reuse_build or HERE / ".build/release/Harness", source, output, str(args.latency), args.mode,
                    "live" if args.abr else args.out / "frames.json" if profiles else "-",
                    *(str(link.getsockname()[1]) for link in links)]
         env = dict(os.environ, HARNESS_BELABOX=str(int(args.receiver.startswith("belabox"))))
@@ -559,6 +559,8 @@ def run(args, scenario, profiles, counts):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--reuse-build", type=Path, nargs="?", const=HERE / ".build/release/Harness",
+                        help="Use an already built harness and peers for a batch")
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--only", choices=SCENARIOS + ROUTES)
     choice.add_argument("--irl", action="store_true")
@@ -754,10 +756,11 @@ def main():
             parser.error("Cannot bind --rebind address " + "; ".join(problems))
     (HERE / ".build").mkdir(exist_ok=True)
     with (HERE / ".build" / "harness.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        subprocess.run([HERE / "build.sh", "live" if args.abr else "fixed"], check=True)
-        if args.receiver != "stock":
-            subprocess.run([HERE / "peers.sh", args.receiver], check=True)
+        if not args.reuse_build:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            subprocess.run([HERE / "build.sh", "live" if args.abr else "fixed"], check=True)
+            if args.receiver != "stock":
+                subprocess.run([HERE / "peers.sh", args.receiver], check=True)
     args.out.mkdir(parents=True, exist_ok=True)
     source_path = media_source(args)
     if args.reference:

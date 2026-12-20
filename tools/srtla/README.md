@@ -525,7 +525,41 @@ DNS, physical radios, background suspension and encoder thermals still
 need device validation. The seeded distribution deliberately
 overrepresents faults and cannot estimate their frequency in the field.
 
-### Short setup and receiver failure experiments
+### Matched candidate batches
+
+Run the four short comparisons from this directory. Use a fresh output
+directory for each batch. These commands use the local references from
+the earlier runs. To create replacement fixtures with the same durations,
+use the reference preparation instructions in [round 18](ROUND18.md).
+
+```sh
+./build.sh live
+./peers.sh belabox-patched
+python3 candidates.py handshake --out report/retest/handshake --reference report/round6/greenwich-14.mkv
+python3 candidates.py group --out report/retest/group --reference report/round6/greenwich-17.mkv
+python3 candidates.py pacing --out report/retest/pacing --reference report/round10/kabukicho-24.mkv
+python3 candidates.py rtt --out report/retest/rtt --reference report/round6/greenwich-14.mkv
+python3 score_candidates.py report/retest/{handshake,group,pacing,rtt}
+```
+
+Append `--validation` and change the output path to run 12 fresh cases
+per suite. For the RTT suite, `--interaction` instead crosses retries
+on and off with Fight and calibrated Fight over 24 cases.
+Use `--jobs` to opt into concurrent runs. Avoid builds during
+capture and check the maximum encoder lateness in `trials.csv`. The
+runner reuses the built sender and peers and saves their hashes and
+the shuffled design in `plan.json`. Use `--binary` for a separate Swift
+release executable. A single run's `command.json` includes the resolved
+paths. Keep these local. Score only after all commands finish.
+
+The scorer checks case coverage, source identity within the batch,
+requested setup losses, group change, transport flags and analysis
+errors. It keeps failed recovery checks in the CSV. Blank timing values
+mean no verified return was observed. Do not rank missing media as
+a zero-second startup. Compare clip and live totals for single-session
+cases only, since the switcher resets on a new session.
+
+## Short setup and receiver failure experiments
 
 ```sh
 cd tools/srtla
@@ -548,8 +582,13 @@ Use separate output directories and the same `--reference` for comparisons.
   `induction`, `induction-reply`, `conclusion` or `conclusion-reply`. Repeat
   the flag to drop successive packets. Each attempt logs direction, link,
   message and loss reason in `setup.csv`. An unused injection fails the check.
-- `--retry-handshake` resends the current SRT handshake after 250 ms, then
-  500 ms, then once per second within the existing connect timeout.
+- `--retry-handshake` retries induction after 250 ms. For the first conclusion
+  retry, wait twice the measured induction RTT bounded to 250–500 ms, or
+  250 ms after an ambiguous induction. Subsequent waits are 500 ms and
+  then one second. The five-second deadline still starts at induction.
+  Duplicate challenges cannot restart the timer. A different cookie or
+  peer gets a new conclusion. Late replies after stop or connection are
+  ignored in both arms.
 - `--adaptive-registration` replaces fixed refresh. Outstanding packets
   trigger a probe after at least 250 ms of silence and twice RTT plus 50 ms.
   Idle paths wait at least 1.5 s. Retries back off to four seconds. A rejected
@@ -661,9 +700,12 @@ For adaptive encoding, compare `--abr fight` and `--abr calibrated`.
 The harness uses the same Fight controller and cadence. For its first
 five updates when the two-step SRT handshake took at least 300 ms,
 calibrated mode uses half the handshake time, capped at 250 ms, as a
-lower bound on the RTT sample. A handshake retry can inflate this estimate.
-Keep a fixed-rate comparison to distinguish transport gains from reduced
-offered load.
+lower bound on the RTT sample. `--abr seeded` tests just the first update.
+A retry invalidates the combined measurement. Both modes can use a
+clean induction RTT if only conclusion was retried. After a retried
+induction, they use reported RTT. Check the first Fight sample and retry
+count in `attempt-*/stream.log`. Keep a fixed-rate
+comparison to distinguish transport gains from reduced offered load.
 
 In `recovery.json`, `startup_s` is the first encoded source frame's time.
 `post_start_unverified_s` counts missing or unverified source time from

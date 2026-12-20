@@ -64,6 +64,87 @@ private func wait(_ seconds: Double) async throws {
 
 struct HandshakeSuite {
     @Test
+    func repeatedInductionDoesNotRestartConclusion() async throws {
+        let (sender, recorder) = makeSender(retry: true)
+        sender.start()
+        input(sender, type: induction)
+        input(sender, type: induction)
+        input(sender, type: induction)
+        #expect(recorder.handshakes == [induction, conclusion])
+        try await wait(0.45)
+        #expect(recorder.handshakes == [induction, conclusion, conclusion])
+        input(sender, type: conclusion)
+        #expect(recorder.connected == 1)
+        sender.stop()
+    }
+
+    @Test
+    func prematureConclusionDoesNotCancelInduction() async throws {
+        let (sender, recorder) = makeSender(retry: true)
+        sender.start()
+        input(sender, type: conclusion)
+        #expect(recorder.connected == 0)
+        try await wait(0.45)
+        #expect(recorder.handshakes == [induction, induction])
+        input(sender, type: induction)
+        input(sender, type: conclusion)
+        #expect(recorder.connected == 1)
+        sender.stop()
+    }
+
+    @Test(arguments: [true, false])
+    func lateRepliesCannotRestartSender(retry: Bool) {
+        let (sender, recorder) = makeSender(retry: retry)
+        sender.start()
+        input(sender, type: induction)
+        input(sender, type: conclusion)
+        input(sender, type: induction)
+        input(sender, type: conclusion)
+        sender.stop()
+        input(sender, type: induction)
+        input(sender, type: conclusion)
+        #expect(recorder.handshakes == [induction, conclusion])
+        #expect(recorder.connected == 1)
+        #expect(recorder.disconnected == 1)
+    }
+
+    @Test
+    func delayedInductionDoesNotExtendConnectionDeadline() async throws {
+        let (sender, recorder) = makeSender(retry: true)
+        sender.start()
+        try await wait(2)
+        input(sender, type: induction)
+        try await wait(3.35)
+        #expect(recorder.disconnected == 1)
+        let count = recorder.handshakes.count
+        input(sender, type: conclusion)
+        try await wait(1.05)
+        #expect(recorder.handshakes.count == count)
+        #expect(recorder.connected == 0)
+        #expect(recorder.disconnected == 1)
+    }
+
+    @Test
+    func conclusionDelayUsesBoundedInductionTime() {
+        #expect(SrtHandshakeRetryPolicy.delay(attempt: 0, inductionRtt: 0.02) == 0.25)
+        #expect(SrtHandshakeRetryPolicy.delay(attempt: 0, inductionRtt: 0.19) == 0.38)
+        #expect(SrtHandshakeRetryPolicy.delay(attempt: 0, inductionRtt: 0.8) == 0.5)
+        #expect(SrtHandshakeRetryPolicy.delay(attempt: 1, inductionRtt: 0.02) == 0.5)
+        #expect(SrtHandshakeRetryPolicy.delay(attempt: 2, inductionRtt: 0.02) == 1)
+    }
+
+    @Test
+    func lostPeerStopsAtConnectionTimeout() async throws {
+        let (sender, recorder) = makeSender(retry: true)
+        sender.start()
+        try await wait(5.4)
+        #expect(recorder.disconnected == 1)
+        #expect(recorder.handshakes.count == 7)
+        #expect(recorder.handshakes.allSatisfy { $0 == induction })
+        #expect(recorder.connected == 0)
+    }
+
+    @Test
     func retryScheduleIsBounded() {
         let delays = (0 ..< 20).map { SrtHandshakeRetryPolicy.delay(attempt: $0) }
         #expect(delays.prefix(3) == [0.25, 0.5, 1])

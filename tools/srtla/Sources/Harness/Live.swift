@@ -23,12 +23,15 @@ struct EncoderLimit {
     }
 }
 
-struct HandshakeRtt {
-    static func sample(reported: Double, handshakeMs: Double, tick: Int) -> Double {
-        guard tick <= 5, handshakeMs >= 300 else {
+enum HandshakeRtt {
+    static func sample(reported: Double, handshakeMs: Double, tick: Int, retries: Int = 0,
+                       inductionMs: Double? = nil, firstOnly: Bool = false) -> Double
+    {
+        let estimate = retries == 0 ? handshakeMs / 2 : (inductionMs ?? 0)
+        guard tick <= (firstOnly ? 1 : 5), estimate >= 150 else {
             return reported
         }
-        return max(reported, min(250, handshakeMs / 2))
+        return max(reported, min(250, estimate))
     }
 }
 
@@ -64,6 +67,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private var accelerations = 0
     private var overshoots = 0
     private var handshakeMs = 0.0
+    private var handshakeRetries = 0
+    private var inductionMs: Double?
 
     init(input: String, output: String, latency: UInt16) {
         let env = ProcessInfo.processInfo.environment
@@ -93,7 +98,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             } else {
                 hybrid = HybridController(target: target, latencyMs: self.latency)
             }
-        } else if mode == "fight" || mode == "calibrated" {
+        } else if ["fight", "calibrated", "seeded"].contains(mode) {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
         } else if mode == "rebound" {
             rebound = ReboundController(target: target, latencyMs: self.latency)
@@ -122,7 +127,10 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         recoveryKeyframe.mutate { $0 = true }
     }
 
-    func start(client: SrtlaClient, stream: Stream, handshakeMs: Double) {
+    func start(client: SrtlaClient, stream: Stream, handshakeMs: Double, handshakeRetries: Int,
+               inductionMs: Double?) {
+        self.inductionMs = inductionMs
+        self.handshakeRetries = handshakeRetries
         self.handshakeMs = handshakeMs
         if trackDelivery {
             let path = folder.appendingPathComponent("controller.csv")
@@ -159,7 +167,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     private func startController(client: SrtlaClient, stream: Stream) {
-        let interval = ["fight", "calibrated", "rebound", "surge", "accelerated", "catchup"].contains(mode) ? 0.2 : 0.02
+        let interval = ["fight", "calibrated", "seeded", "rebound", "surge", "accelerated", "catchup"]
+            .contains(mode) ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
             self.updateController(client: client, stream: stream, stats: stream.stats(), interval: interval,
@@ -215,9 +224,17 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             logAcceleration(rebound)
             return
         }
-        let rtt = mode == "calibrated"
-            ? HandshakeRtt.sample(reported: stats.msRtt, handshakeMs: handshakeMs, tick: ticks)
-            : stats.msRtt
+        let rtt: Double = switch mode {
+        case "calibrated", "seeded":
+            HandshakeRtt.sample(reported: stats.msRtt, handshakeMs: handshakeMs, tick: ticks,
+                                retries: handshakeRetries, inductionMs: inductionMs, firstOnly: mode == "seeded")
+        default:
+            stats.msRtt
+        }
+        if ticks == 1, ["fight", "calibrated", "seeded"].contains(mode) {
+            logger.info("Fight startup: handshake=\(handshakeMs) retries=\(handshakeRetries) "
+                + "reported=\(stats.msRtt) applied=\(rtt)")
+        }
         algorithm?.update(stats: StreamStats(
             rttMs: rtt, packetsInFlight: Double(stats.pktFlightSize),
             transportBitrate: transport, latency: latency,

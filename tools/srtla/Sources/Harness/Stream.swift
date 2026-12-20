@@ -284,7 +284,13 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func srtSenderConnected() {
         start = .now()
-        live?.start(client: client, stream: self, handshakeMs: Double(handshakeStart.duration(to: .now).milliseconds))
+        live?.start(
+            client: client,
+            stream: self,
+            handshakeMs: Double(handshakeStart.duration(to: .now).milliseconds),
+            handshakeRetries: sender.handshakeRetries,
+            inductionMs: sender.inductionRtt.map { $0 * 1000 }
+        )
         timer.startPeriodic(interval: 0.004) { self.tick() }
     }
 
