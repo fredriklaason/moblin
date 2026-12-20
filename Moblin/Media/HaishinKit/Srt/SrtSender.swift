@@ -189,6 +189,144 @@ struct SrtRepairPolicy {
     }
 }
 
+enum SrtRepairDecision {
+    case wait
+    case repair
+    case suppress
+}
+
+struct SrtRepairSignals {
+    var probes = 0
+    var sinceProbeUs: Int64?
+    var recentNakLosses = 0
+    var queuedAgeUs: Int64?
+    var rttFloorUs: UInt32 = 0
+}
+
+struct SrtCongestionAwareRepairPolicy {
+    let base: SrtRepairPolicy
+
+    func decide(ageUs: Int64,
+                sinceRetryUs: Int64?,
+                rttUs: UInt32,
+                signals: SrtRepairSignals) -> SrtRepairDecision
+    {
+        guard base.shouldRepair(ageUs: ageUs, sinceRetryUs: sinceRetryUs, rttUs: rttUs) else {
+            return .wait
+        }
+        let rtt = Int64(rttUs)
+        if signals.probes >= 2 {
+            return .suppress
+        }
+        if let queuedAgeUs = signals.queuedAgeUs, queuedAgeUs >= max(50000, rtt / 2) {
+            return .suppress
+        }
+        if sinceRetryUs == nil, signals.probes == 0 {
+            return .repair
+        }
+        if let sinceProbeUs = signals.sinceProbeUs, sinceProbeUs < max(40000, rtt) {
+            return .wait
+        }
+        if signals.recentNakLosses >= 8 {
+            return .suppress
+        }
+        let rttFloor = Int64(signals.rttFloorUs)
+        if rttFloor > 0, rtt > rttFloor * 3 / 2 + 30000 {
+            return .suppress
+        }
+        return .repair
+    }
+}
+
+final class SrtRepairMonitor {
+    private let policy: SrtCongestionAwareRepairPolicy
+    private var head: UInt32?
+    private var probes = 0
+    private(set) var suppressed = 0
+    private var repairSuppressedSequenceNumber: UInt32?
+    private var latestRepairProbeTime: ContinuousClock.Instant?
+    private var nakLossesWindowStart = ContinuousClock.now
+    private var nakLossesInWindow = 0
+    private var nakLossesInPreviousWindow = 0
+    private var rttFloorUs: UInt32 = 0
+    private var nextRttFloorUs: UInt32 = 0
+    private var rttFloorWindowStart = ContinuousClock.now
+
+    init(base: SrtRepairPolicy) {
+        policy = SrtCongestionAwareRepairPolicy(base: base)
+    }
+
+    func request(sn: UInt32,
+                 now: ContinuousClock.Instant,
+                 ageUs: Int64,
+                 sinceRetryUs: Int64?,
+                 rttUs: UInt32,
+                 queuedAgeUs: Int64?) -> Bool
+    {
+        if head != sn {
+            head = sn
+            probes = 0
+        }
+        let signals = SrtRepairSignals(probes: probes,
+                                       sinceProbeUs: latestRepairProbeTime?.duration(to: now).microseconds,
+                                       recentNakLosses: recentNakLosses(now: now),
+                                       queuedAgeUs: queuedAgeUs,
+                                       rttFloorUs: rttFloorUs)
+        switch policy.decide(ageUs: ageUs, sinceRetryUs: sinceRetryUs, rttUs: rttUs, signals: signals) {
+        case .repair:
+            probes += 1
+            latestRepairProbeTime = now
+            return true
+        case .suppress:
+            if repairSuppressedSequenceNumber != sn {
+                repairSuppressedSequenceNumber = sn
+                suppressed += 1
+            }
+        case .wait:
+            break
+        }
+        return false
+    }
+
+    private func recentNakLosses(now: ContinuousClock.Instant) -> Int {
+        let elapsed = nakLossesWindowStart.duration(to: now)
+        if elapsed >= .milliseconds(200) {
+            return 0
+        } else if elapsed >= .milliseconds(100) {
+            return nakLossesInWindow
+        } else {
+            return nakLossesInWindow + nakLossesInPreviousWindow
+        }
+    }
+
+    func updateNakLosses(count: Int, now: ContinuousClock.Instant) {
+        let elapsed = nakLossesWindowStart.duration(to: now)
+        if elapsed >= .milliseconds(100) {
+            nakLossesInPreviousWindow = elapsed >= .milliseconds(200) ? 0 : nakLossesInWindow
+            nakLossesInWindow = 0
+            nakLossesWindowStart = now
+        }
+        nakLossesInWindow += count
+    }
+
+    func updateRttFloor(rttUs: UInt32, now: ContinuousClock.Instant) {
+        guard rttUs > 0 else {
+            return
+        }
+        if rttFloorUs == 0 || rttUs < rttFloorUs {
+            rttFloorUs = rttUs
+        }
+        if nextRttFloorUs == 0 || rttUs < nextRttFloorUs {
+            nextRttFloorUs = rttUs
+        }
+        if rttFloorWindowStart.duration(to: now) >= .seconds(10) {
+            rttFloorUs = nextRttFloorUs
+            nextRttFloorUs = rttUs
+            rttFloorWindowStart = now
+        }
+    }
+}
+
 class SrtSender: @unchecked Sendable {
     weak var delegate: (any SrtSenderDelegate)?
     private var nextSequenceNumber: UInt32 = .random(in: 0 ..< 10000)
@@ -196,7 +334,9 @@ class SrtSender: @unchecked Sendable {
     private let streamId: String?
     private let experimental: Bool
     private let repairPolicy: SrtRepairPolicy?
+    private let repairMonitor: SrtRepairMonitor?
     private(set) var repairRequests = 0
+    var repairSuppressed: Int { repairMonitor?.suppressed ?? 0 }
     private var packetsToSend: Deque<SrtDataPacket> = []
     private var packetsInFlight: Deque<SrtDataPacket> = []
     private var packetsInFlightBySequenceNumber: [UInt32: SrtDataPacket] = [:]
@@ -221,8 +361,19 @@ class SrtSender: @unchecked Sendable {
     private var clock = SrtClock()
     private let connectTimer = SimpleTimer(queue: srtlaClientQueue)
 
-    init(streamId: String?, latency: UInt16, experimental: Bool, repairStalls: Bool = false) {
-        repairPolicy = repairStalls ? SrtRepairPolicy(latencyMs: latency) : nil
+    init(streamId: String?,
+         latency: UInt16,
+         experimental: Bool,
+         repairStalls: Bool = false,
+         congestionAwareRepair: Bool = false)
+    {
+        let repairPolicy = repairStalls ? SrtRepairPolicy(latencyMs: latency) : nil
+        self.repairPolicy = repairPolicy
+        if let repairPolicy, congestionAwareRepair {
+            repairMonitor = SrtRepairMonitor(base: repairPolicy)
+        } else {
+            repairMonitor = nil
+        }
         self.streamId = streamId
         self.latency = latency
         self.experimental = experimental
@@ -278,9 +429,7 @@ class SrtSender: @unchecked Sendable {
         }
         if let repairPolicy, let head = packetsInFlight.first, packetsInFlight.count > 1,
            numberOfPacketsToRetransmit() == 0,
-           repairPolicy.shouldRepair(ageUs: head.createdAt.duration(to: now).microseconds,
-                                     sinceRetryUs: head.retransmittedAt?.duration(to: now).microseconds,
-                                     rttUs: rttUs)
+           shouldRepair(head: head, policy: repairPolicy, now: now)
         {
             appendSequenceNumberToRetransmit(head.sequenceNumber)
             repairRequests += 1
@@ -305,6 +454,20 @@ class SrtSender: @unchecked Sendable {
 
     func getPerformanceData() -> SrtPerformanceData? {
         performanceData.value
+    }
+
+    private func shouldRepair(head: SrtDataPacket, policy: SrtRepairPolicy, now: ContinuousClock.Instant) -> Bool {
+        let ageUs = head.createdAt.duration(to: now).microseconds
+        let sinceRetryUs = head.retransmittedAt?.duration(to: now).microseconds
+        guard let repairMonitor else {
+            return policy.shouldRepair(ageUs: ageUs, sinceRetryUs: sinceRetryUs, rttUs: rttUs)
+        }
+        return repairMonitor.request(sn: head.sequenceNumber,
+                                     now: now,
+                                     ageUs: ageUs,
+                                     sinceRetryUs: sinceRetryUs,
+                                     rttUs: rttUs,
+                                     queuedAgeUs: packetsToSend.first?.createdAt.duration(to: now).microseconds)
     }
 
     private func handleConnectTimeout() {
@@ -497,7 +660,7 @@ class SrtSender: @unchecked Sendable {
         case .ack:
             try handleAckPacket(commonHeader: commonHeader, reader: reader, now: now)
         case .nak:
-            try handleNakPacket(reader: reader)
+            try handleNakPacket(reader: reader, now: now)
         case .shutdown:
             try handleShutdownPacket()
         case .ackack:
@@ -556,6 +719,7 @@ class SrtSender: @unchecked Sendable {
         removeAckedPackets(lastAcknowledgedPacketSequenceNumber)
         if commonHeader.typeSpecificInformation != 0 {
             rttUs = try reader.readUInt32()
+            repairMonitor?.updateRttFloor(rttUs: rttUs, now: now)
             updateSendRate(now: now)
             updatePerformanceData()
             ackAckPacket.update(ackNumber: commonHeader.typeSpecificInformation, timestamp: clock.timestamp())
@@ -600,7 +764,7 @@ class SrtSender: @unchecked Sendable {
         }
     }
 
-    private func handleNakPacket(reader: ByteReader) throws {
+    private func handleNakPacket(reader: ByteReader, now: ContinuousClock.Instant) throws {
         while let sequenceNumber = try? reader.readUInt32() {
             if isSrtSnRange(sn: sequenceNumber) {
                 let firstSequenceNumber = sequenceNumber & 0x7FFF_FFFF
@@ -608,6 +772,7 @@ class SrtSender: @unchecked Sendable {
                 guard upToNakSequenceNumber &- firstSequenceNumber < srtMaximumFlowWindowSizeInPackets else {
                     continue
                 }
+                repairMonitor?.updateNakLosses(count: Int(upToNakSequenceNumber &- firstSequenceNumber) + 1, now: now)
                 for sequenceNumber in firstSequenceNumber ... upToNakSequenceNumber {
                     guard numberOfPacketsToRetransmit() < 1000 else {
                         return
@@ -615,6 +780,7 @@ class SrtSender: @unchecked Sendable {
                     appendSequenceNumberToRetransmit(sequenceNumber)
                 }
             } else {
+                repairMonitor?.updateNakLosses(count: 1, now: now)
                 guard numberOfPacketsToRetransmit() < 1000
                 else {
                     return
