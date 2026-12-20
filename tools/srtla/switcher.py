@@ -111,14 +111,15 @@ def match_runs(runs):
         route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
-        for key, label in (("rapid_registration", "rapid-reg"), ("resume_repair", "resume-repair"),
+        for key, label in (("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),
+                           ("rapid_registration", "rapid-reg"), ("resume_repair", "resume-repair"),
                            ("adaptive_registration", "adaptive-reg"), ("retry_handshake", "retry-handshake"),
                            ("recover_group", "recover-group")):
             if report.get(key):
                 mode += "+" + label
         policy = mode, report["abr"]
         common = tuple(report[k] for k in ("seconds", "latency_ms", "receiver", "video_kbps", "source_sha256"))
-        signature = common, report.get("rebind"), hashlib.sha256(route).digest()
+        signature = common, report.get("keyframe_seconds", 1), report.get("rebind"), hashlib.sha256(route).digest()
         if settings.setdefault(seed, signature) != signature:
             raise ValueError(f"Different source, route or settings for seed {seed} in {folder}")
         if seed in groups[policy]:

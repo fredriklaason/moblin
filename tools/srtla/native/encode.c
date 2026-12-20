@@ -10,6 +10,9 @@
 
 #define TIERS 3
 #define AUDIO_ONLY 3
+#define KEYFRAME_REQUEST 0x80000000u
+#define KEYFRAME_REPORT 0x40000000u
+#define TIER_MASK 0x3f
 
 static const int steps[TIERS] = {1, 2, 6};
 
@@ -54,7 +57,8 @@ static void setup_tier(Tier *t, int index, AVCodecContext *decoder) {
     p->i_timebase_den = 30;
     p->b_vfr_input = 0;
     p->i_threads = 2;
-    p->i_keyint_max = 30 / steps[index];
+    const char *interval = getenv("HARNESS_KEYFRAME_SECONDS");
+    p->i_keyint_max = (interval && !strcmp(interval, "2") ? 60 : 30) / steps[index];
     p->i_scenecut_threshold = 0;
     p->rc.i_rc_method = X264_RC_ABR;
     p->rc.f_vbv_buffer_init = 0.5;
@@ -79,8 +83,8 @@ static void open_tier(Tier *t, int kbps) {
     if (!t->encoder) fail("x264 open");
 }
 
-static void encode(AVFormatContext *out, AVStream *v, Tier *t, AVFrame *frame, int64_t pts,
-                   int duration, int idr, int kbps) {
+static int encode(AVFormatContext *out, AVStream *v, Tier *t, AVFrame *frame, int64_t pts,
+                  int duration, int idr, int force, int kbps) {
     if (idr) {
         open_tier(t, kbps);
     } else if (t->kbps != kbps) {
@@ -97,7 +101,7 @@ static void encode(AVFormatContext *out, AVStream *v, Tier *t, AVFrame *frame, i
     x264_picture_t pic, encoded;
     x264_picture_init(&pic);
     pic.i_pts = t->pts++;
-    pic.i_type = idr ? X264_TYPE_IDR : X264_TYPE_AUTO;
+    pic.i_type = idr || force ? X264_TYPE_IDR : X264_TYPE_AUTO;
     pic.img.i_csp = X264_CSP_I420;
     pic.img.i_plane = 3;
     for (int j = 0; j < 3; j++) {
@@ -108,7 +112,7 @@ static void encode(AVFormatContext *out, AVStream *v, Tier *t, AVFrame *frame, i
     int count;
     int size = x264_encoder_encode(t->encoder, &nal, &count, &pic, &encoded);
     if (size <= 0) fail("x264 produced no frame");
-    if (idr && !encoded.b_keyframe) fail("x264 ignored IDR request");
+    if ((idr || force) && !encoded.b_keyframe) fail("x264 ignored IDR request");
     AVPacket packet = {0};
     packet.data = nal->p_payload;
     packet.size = size;
@@ -117,6 +121,7 @@ static void encode(AVFormatContext *out, AVStream *v, Tier *t, AVFrame *frame, i
     packet.flags = encoded.b_keyframe ? AV_PKT_FLAG_KEY : 0;
     packet.stream_index = v->index;
     check(av_write_frame(out, &packet));
+    return encoded.b_keyframe;
 }
 
 #define PCR_GAP (95 * 27000)
@@ -195,14 +200,16 @@ int main(int argc, char **argv) {
     AVFrame *frame = av_frame_alloc();
     int64_t resume = av_rescale_q(first, (AVRational){1, 30}, video->time_base);
     if (first) check(av_seek_frame(in, video->index, resume, AVSEEK_FLAG_BACKWARD));
-    int shown = -1, since = 0;
+    int shown = -1, since = 0, pending = 0;
     int64_t delay = av_rescale(out->max_delay - out->output_ts_offset, 90000, AV_TIME_BASE);
     Clock clock = {-1, 15};
     for (int i = 0; i < frames; i++) {
         uint32_t command;
         if (fread(&command, 4, 1, stdin) != 1) return 1;
         command = ntohl(command);
-        int tier = command >> 24, kbps = command & 0xffffff;
+        int report = (command & KEYFRAME_REPORT) != 0, keyframe = 0;
+        if (command & KEYFRAME_REQUEST) pending = 1;
+        int tier = command >> 24 & TIER_MASK, kbps = command & 0xffffff;
         if (tier > AUDIO_ONLY) fail("invalid tier");
         if (kbps < 8) kbps = 8;
         int got = 0;
@@ -231,7 +238,9 @@ int main(int argc, char **argv) {
                 since++;
                 tick = av_rescale_q(frame->best_effort_timestamp, video->time_base, v->time_base);
                 if (tier != AUDIO_ONLY && (tier != shown || since >= steps[tier])) {
-                    encode(out, v, &tiers[tier], frame, tick, steps[tier], tier != shown, kbps);
+                    keyframe |= encode(out, v, &tiers[tier], frame, tick, steps[tier], tier != shown,
+                                       pending, kbps);
+                    pending = 0;
                     since = 0;
                 }
                 shown = tier == AUDIO_ONLY ? -1 : tier;
@@ -249,7 +258,7 @@ int main(int argc, char **argv) {
         int64_t pcr = (tick - delay) * 300;
         int added = pcr >= 0 && (clock.pcr < 0 || pcr - clock.pcr >= PCR_GAP) ? 188 : 0;
         if (added) stamp(&clock, extra, v->id, pcr);
-        uint32_t length = htonl(n + added);
+        uint32_t length = htonl((uint32_t)(n + added) | (report && keyframe ? KEYFRAME_REQUEST : 0));
         if (fwrite(&length, 4, 1, stdout) != 1 || (n && fwrite(bytes, n, 1, stdout) != 1) ||
             (added && fwrite(extra, added, 1, stdout) != 1))
             return 1;

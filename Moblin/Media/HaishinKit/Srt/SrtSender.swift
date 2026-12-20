@@ -204,6 +204,105 @@ struct SrtRegistrationRepair {
     }
 }
 
+struct SrtAckRate {
+    private var start: ContinuousClock.Instant?
+    private var count = 0
+    private(set) var packetsPerSecond = 0.0
+
+    mutating func record(acknowledged: Int, now: ContinuousClock.Instant) {
+        guard let start else {
+            self.start = now
+            return
+        }
+        count += acknowledged
+        let elapsed = start.duration(to: now).seconds
+        guard elapsed >= 0.4 else {
+            return
+        }
+        let rate = Double(count) / elapsed
+        packetsPerSecond = packetsPerSecond == 0 ? rate : 0.6 * packetsPerSecond + 0.4 * rate
+        self.start = now
+        count = 0
+    }
+}
+
+struct SrtReplayCandidate: Equatable {
+    let sequenceNumber: UInt32
+    let createdAt: ContinuousClock.Instant
+}
+
+struct SrtReplayStats: Equatable {
+    var planned = 0
+    var released = 0
+    var expired = 0
+    var skipped = 0
+    var cancelled = 0
+}
+
+struct SrtPacedReplay {
+    static let rateShare = 0.25
+    static let maximumBurst = 8.0
+    static let maximumPlanned = 128
+    private var pending: Deque<SrtReplayCandidate> = []
+    private var credit = 0.0
+    private var lastRelease: ContinuousClock.Instant?
+    private(set) var stats = SrtReplayStats()
+
+    var isActive: Bool {
+        !pending.isEmpty
+    }
+
+    mutating func start(candidates: [SrtReplayCandidate], now: ContinuousClock.Instant) {
+        cancel()
+        pending = Deque(candidates.prefix(Self.maximumPlanned))
+        stats.planned += pending.count
+        credit = Self.maximumBurst
+        lastRelease = now
+    }
+
+    mutating func cancel() {
+        stats.cancelled += pending.count
+        pending.removeAll()
+    }
+
+    mutating func release(now: ContinuousClock.Instant,
+                          ratePps: Double,
+                          rttUs: UInt32,
+                          latencyMs: UInt16,
+                          retransmitsQueued: Int,
+                          queuedAgeUs: Int64?,
+                          eligible: (UInt32) -> Bool) -> [UInt32]
+    {
+        guard !pending.isEmpty else {
+            return []
+        }
+        let elapsedUs = max(0, lastRelease?.duration(to: now).microseconds ?? 0)
+        lastRelease = now
+        let earned = Double(elapsedUs) / 1_000_000 * max(0, ratePps) * Self.rateShare
+        credit = min(Self.maximumBurst, credit + earned)
+        let rtt = Int64(rttUs)
+        let deadline = Int64(latencyMs) * 1000 - rtt / 2 - 30000
+        while let first = pending.first, first.createdAt.duration(to: now).microseconds >= deadline {
+            pending.removeFirst()
+            stats.expired += 1
+        }
+        guard retransmitsQueued == 0, queuedAgeUs.map({ $0 < max(50000, rtt / 2) }) ?? true else {
+            return []
+        }
+        var released: [UInt32] = []
+        while credit >= 1, let candidate = pending.popFirst() {
+            guard eligible(candidate.sequenceNumber) else {
+                stats.skipped += 1
+                continue
+            }
+            released.append(candidate.sequenceNumber)
+            credit -= 1
+        }
+        stats.released += released.count
+        return released
+    }
+}
+
 struct SrtRepairPolicy {
     let latencyMs: UInt16
 
@@ -364,6 +463,10 @@ class SrtSender: @unchecked Sendable {
     private let streamId: String?
     private let experimental: Bool
     private var registrationRepair = SrtRegistrationRepair()
+    private var pacedReplay = SrtPacedReplay()
+    private let bandwidthAware: Bool
+    private var ackRate = SrtAckRate()
+    var replayStats: SrtReplayStats { pacedReplay.stats }
     private let repairPolicy: SrtRepairPolicy?
     private let repairMonitor: SrtRepairMonitor?
     private(set) var repairRequests = 0
@@ -402,9 +505,11 @@ class SrtSender: @unchecked Sendable {
          experimental: Bool,
          repairStalls: Bool = false,
          congestionAwareRepair: Bool = false,
-         retryHandshake: Bool = false)
+         retryHandshake: Bool = false,
+         bandwidthAware: Bool = false)
     {
         self.retryHandshake = retryHandshake
+        self.bandwidthAware = bandwidthAware
         let repairPolicy = repairStalls ? SrtRepairPolicy(latencyMs: latency) : nil
         self.repairPolicy = repairPolicy
         if let repairPolicy, congestionAwareRepair {
@@ -472,6 +577,9 @@ class SrtSender: @unchecked Sendable {
             appendSequenceNumberToRetransmit(head.sequenceNumber)
             repairRequests += 1
         }
+        if pacedReplay.isActive {
+            releaseReplay(now: now)
+        }
         outputPackets(now: now)
         dropOldPackets(now: now)
         checkIfConnected(now: now)
@@ -493,6 +601,16 @@ class SrtSender: @unchecked Sendable {
         else {
             return
         }
+        if bandwidthAware {
+            let candidates = packetsInFlight.lazy
+                .prefix { $0.createdAt.duration(to: now).microseconds >= ages.lowerBound }
+                .filter { $0.retransmittedAt == nil && ages.contains($0.createdAt.duration(to: now).microseconds) }
+                .prefix(SrtPacedReplay.maximumPlanned)
+                .map { SrtReplayCandidate(sequenceNumber: $0.sequenceNumber, createdAt: $0.createdAt) }
+            pacedReplay.start(candidates: Array(candidates), now: now)
+            releaseReplay(now: now)
+            return
+        }
         let queued = numberOfPacketsToRetransmit()
         for packet in packetsInFlight {
             let age = packet.createdAt.duration(to: now).microseconds
@@ -504,6 +622,36 @@ class SrtSender: @unchecked Sendable {
             }
         }
         repairRequests += numberOfPacketsToRetransmit() - queued
+    }
+
+    private func releaseReplay(now: ContinuousClock.Instant) {
+        let released = pacedReplay.release(now: now,
+                                           ratePps: min(observedPacketRate(), ackRate.packetsPerSecond),
+                                           rttUs: rttUs,
+                                           latencyMs: latency,
+                                           retransmitsQueued: numberOfPacketsToRetransmit(),
+                                           queuedAgeUs: packetsToSend.first?.createdAt.duration(to: now).microseconds)
+        {
+            guard let packet = packetsInFlightBySequenceNumber[$0] else { return false }
+            return packet.retransmittedAt == nil
+        }
+        for sequenceNumber in released {
+            appendSequenceNumberToRetransmit(sequenceNumber)
+        }
+        repairRequests += released.count
+    }
+
+    private func observedPacketRate() -> Double {
+        guard let first = packetsInFlight.first?.createdAt,
+              let last = packetsToSend.last?.createdAt ?? packetsInFlight.last?.createdAt
+        else {
+            return 0
+        }
+        let spanUs = first.duration(to: last).microseconds
+        guard spanUs > 0 else {
+            return 0
+        }
+        return Double(packetsInFlight.count + packetsToSend.count - 1) * 1_000_000 / Double(spanUs)
     }
 
     func oldestPendingPacketTime() -> ContinuousClock.Instant? {
@@ -817,7 +965,11 @@ class SrtSender: @unchecked Sendable {
                                  now: ContinuousClock.Instant) throws
     {
         let lastAcknowledgedPacketSequenceNumber = try reader.readUInt32()
+        let before = packetsInFlight.count
         removeAckedPackets(lastAcknowledgedPacketSequenceNumber)
+        if bandwidthAware {
+            ackRate.record(acknowledged: before - packetsInFlight.count, now: now)
+        }
         if commonHeader.typeSpecificInformation != 0 {
             rttUs = try reader.readUInt32()
             repairMonitor?.updateRttFloor(rttUs: rttUs, now: now)
@@ -866,6 +1018,9 @@ class SrtSender: @unchecked Sendable {
     }
 
     private func handleNakPacket(reader: ByteReader, now: ContinuousClock.Instant) throws {
+        if pacedReplay.isActive {
+            pacedReplay.cancel()
+        }
         while let sequenceNumber = try? reader.readUInt32() {
             if isSrtSnRange(sn: sequenceNumber) {
                 let firstSequenceNumber = sequenceNumber & 0x7FFF_FFFF

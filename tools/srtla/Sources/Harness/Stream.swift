@@ -1,8 +1,36 @@
 import Foundation
 import Network
 
+struct KeyframeRecovery {
+    let latencyMs: Int64
+    private var lastProgress: ContinuousClock.Instant?
+    private var lastRequest: ContinuousClock.Instant?
+    private var previousAck: UInt32?
+
+    init(latencyMs: Int64) {
+        self.latencyMs = latencyMs
+    }
+
+    mutating func feedback(ack: UInt32, pendingMs: Int64, rttMs: Int64, now: ContinuousClock.Instant) -> Bool {
+        guard previousAck.map({ isSrtSnAcked(sn: $0, ackSn: ack) }) ?? true else {
+            return false
+        }
+        let stalled = lastProgress.map { $0.duration(to: now) >= .milliseconds(300) } ?? false
+        previousAck = ack
+        lastProgress = now
+        guard stalled, pendingMs >= max(300, latencyMs * 3 / 5), pendingMs >= rttMs + 150,
+              lastRequest.map({ $0.duration(to: now) >= .seconds(1) }) ?? true
+        else {
+            return false
+        }
+        lastRequest = now
+        return true
+    }
+}
+
 final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     private let sender: SrtSender
+    private var recovery: KeyframeRecovery?
     private let mode: String
     private let implementation: SettingsStreamSrtlaImplementation
     private let workload: Workload
@@ -30,6 +58,9 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
+        if ProcessInfo.processInfo.environment["HARNESS_RECOVERY_KEYFRAMES"] == "1" {
+            recovery = KeyframeRecovery(latencyMs: Int64(latency))
+        }
         self.workload = workload
         self.live = live
         times = workload.times
@@ -38,7 +69,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         sender = SrtSender(streamId: nil, latency: latency, experimental: false,
                            repairStalls: ["repair", "guarded"].contains(mode),
                            congestionAwareRepair: mode == "guarded",
-                           retryHandshake: ProcessInfo.processInfo.environment["HARNESS_HANDSHAKE"] == "1")
+                           retryHandshake: ProcessInfo.processInfo.environment["HARNESS_HANDSHAKE"] == "1",
+                           bandwidthAware: ProcessInfo.processInfo.environment["HARNESS_PACED_REPLAY"] == "1")
         sender.delegate = self
     }
 
@@ -62,7 +94,28 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         handshakeStart = .now
         sender.start()
     }
-    func srtlaReceivedPacket(packet: Data) { sender.input(packet: packet) }
+    func srtlaReceivedPacket(packet: Data) {
+        if recovery != nil, !ended, packet.count >= 20, !isSrtDataPacket(packet: packet),
+           getSrtControlPacketType(packet: packet) == SrtPacketType.ack.rawValue
+        {
+            let now = ContinuousClock.now
+            let pending = sender.oldestPendingPacketTime()?.duration(to: now).milliseconds ?? 0
+            if recovery?.feedback(ack: packet.getUInt32Be(offset: 16), pendingMs: pending,
+                                  rttMs: Int64(stats().msRtt), now: now) == true
+            {
+                live?.requestRecoveryKeyframe()
+            }
+        }
+        sender.input(packet: packet)
+    }
+
+    func replayStats() -> [String: Int] {
+        srtlaClientQueue.sync {
+            let s = sender.replayStats
+            return ["planned": s.planned, "released": s.released, "expired": s.expired,
+                    "skipped": s.skipped, "cancelled": s.cancelled]
+        }
+    }
     func srtSenderOutput(packet: Data) {
         if initialSequence == nil, !isSrtDataPacket(packet: packet), getSrtControlPacketType(packet: packet) == 0 {
             initialSequence = Int(packet.getUInt32Be(offset: 24))

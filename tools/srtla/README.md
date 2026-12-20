@@ -620,6 +620,40 @@ old that have an estimated half RTT plus 30 ms left before playout. It
 runs at most once per second and stops adding packets when the retransmit
 queue reaches 128. This can consume scarce uplink capacity.
 
+To limit the replay burst, use `--rapid-registration --paced-replay` in
+place of `--rapid-registration --resume-repair`. The paced policy uses
+the same age window and keeps at most 128 candidates. It starts with
+eight packets of credit and refills at 25% of the lower of two rates,
+the sender's pending packet rate and a smoothed count of newly acknowledged
+packets per second. It samples acknowledgements over at least 400 ms.
+This estimates recent throughput across the bond. It cannot measure spare
+bandwidth on an individual link. The policy yields to queued retries
+and a growing live queue, skips acknowledged or retried packets, expires
+late ones and cancels the plan on a NAK. `paced_replay_stats.released`
+counts packets queued for replay. Actual retransmissions also include
+normal SRT loss repair.
+
+To test a two-second keyframe interval, add `--keyframe-seconds 2` to
+both live encoder runs. The harness defaults to one second. Add
+`--recovery-keyframes` to just the candidate. This requests an H.264
+IDR when an SRT acknowledgement advances after at least 300 ms without
+progress. Before processing that acknowledgement, the oldest pending
+packet must be at least 300 ms old, at least 60% of the playout latency,
+and at least 150 ms older than the measured RTT. Requests are at least
+one second apart. No simulated link events or receiver checksums are
+available to the trigger. This can spend bandwidth even when normal
+retransmission would have repaired all the damage.
+
+In `bitrate.csv`, `keyframe_requested` marks a request sent to x264
+and `keyframe` marks actual output, including scheduled keyframes.
+Reduced frame rates can defer a request to the next video frame.
+In `recovery.json`, compare each attempt's `keyframe_requests`,
+`keyframes` and `verified_video_keyframes` by source frame number.
+The last list requires the received picture to decode identically to
+the sender's encoded picture. Check `post_start_unverified_s` separately
+for audio and video together. These switches leave the phone's encoder
+and default sender behavior unchanged.
+
 For adaptive encoding, compare `--abr fight` and `--abr calibrated`.
 The harness uses the same Fight controller and cadence. For its first
 five updates when the two-step SRT handshake took at least 300 ms,

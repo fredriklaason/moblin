@@ -55,14 +55,20 @@ def packets(data):
         yield pid, payload, pcr is not None
 
 
-def run(source, ticks, first=0):
+def run(source, ticks, first=0, requests=(), reports=None, interval=1):
     chunks = []
     with subprocess.Popen([ENCODER, source, str(len(ticks)), "2500", str(first)], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as helper:
-        for tier, kbps in ticks:
-            helper.stdin.write(struct.pack(">I", tier << 24 | kbps))
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=dict(os.environ, HARNESS_KEYFRAME_SECONDS=str(interval))) as helper:
+        for i, (tier, kbps) in enumerate(ticks):
+            flags = (i in requests) << 31 | (reports is not None) << 30
+            helper.stdin.write(struct.pack(">I", flags | tier << 24 | kbps))
             helper.stdin.flush()
             (size,) = struct.unpack(">I", helper.stdout.read(4))
+            if reports is not None:
+                if size >> 31:
+                    reports.append(i)
+                size &= 0x7fffffff
             chunks.append(helper.stdout.read(size))
         helper.stdin.close()
         assert helper.wait() == 0
@@ -120,6 +126,24 @@ class EncoderTests(unittest.TestCase):
                                 "frame=media_type,pts_time,width,height,key_frame,pict_type,nb_samples",
                                 "-of", "json", cls.output], capture_output=True, text=True, check=True)
         cls.frames = json.loads(probe.stdout)["frames"]
+
+    def test_requested_keyframes_match_decoded_pictures_at_each_cadence(self):
+        for tier, step in enumerate(STEPS):
+            with self.subTest(tier=tier):
+                reports = []
+                ticks = [(tier, 1800)] * len(self.ticks)
+                chunks = run(self.source, ticks, requests={37}, reports=reports, interval=2)
+                first = math.ceil(37 / step) * step
+                self.assertEqual(reports, [0, *range(first, len(ticks), 60)])
+                path = self.folder / f"request-{tier}.ts"
+                path.write_bytes(b"".join(chunks))
+                self.assertEqual(decode_errors(path), (0, ""))
+                probe = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v",
+                                                 "-show_entries", "frame=pts_time,key_frame", "-of", "json", path])
+                frames = json.loads(probe)["frames"]
+                times = [round((float(f["pts_time"]) - 1) * 30) for f in frames]
+                self.assertEqual(times, list(range(0, len(ticks), step)))
+                self.assertEqual([t for t, f in zip(times, frames) if f["key_frame"]], reports)
 
     def test_resume_between_keyframes_preserves_source_clock(self):
         from reconnect import audible, pictures

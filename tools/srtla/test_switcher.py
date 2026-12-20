@@ -102,6 +102,19 @@ class MatchedRunsTests(unittest.TestCase):
         matched = match_runs([a, b])
         self.assertNotEqual(matched[str(a)], matched[str(b)])
 
+    def test_replay_and_keyframes_are_distinct_and_require_matching_intervals(self):
+        a = self.capture("a", "fixed", 23)
+        b = self.capture("b", "fixed", 23)
+        config = b / "report.json"
+        report = json.loads(config.read_text())
+        report.update(paced_replay=True, recovery_keyframes=True, keyframe_seconds=1)
+        config.write_text(json.dumps(report))
+        self.assertEqual(match_runs([a, b])[str(b)], ("repair+paced-replay+recovery-idr", "fixed"))
+        report.update(keyframe_seconds=2)
+        config.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "Different source, route or settings"):
+            match_runs([a, b])
+
     def test_refuses_unpaired_seeds(self):
         with self.assertRaisesRegex(ValueError, "same seeds"):
             match_runs([self.capture("a", "fight", 7), self.capture("b", "recovery", 19)])

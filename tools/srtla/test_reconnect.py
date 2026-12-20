@@ -6,10 +6,24 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from radio import Sample, read_trace
-from reconnect import Disconnect, blackouts, media_interruptions, rebind_windows, recover, sustained, verified_timeline
+from reconnect import Disconnect, blackouts, measure, media_interruptions, rebind_windows, recover, sustained, verified_timeline
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_keyframe_verification_separates_requests_video_and_audio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "arrivals.csv").write_text("frame,uptime_ns\n0,1000000000\n2,1100000000\n")
+            (folder / "bitrate.csv").write_text(
+                "frame,ts_bytes,keyframe_requested,keyframe\n0,188,0,1\n1,188,1,0\n2,188,0,1\n")
+            event = {}
+            with patch("reconnect.pictures", side_effect=[{0: "a", 2: "b"}, {0: "x", 2: "b"}]), \
+                    patch("reconnect.audible", return_value={0}):
+                self.assertEqual(measure(folder, 0, event), {})
+            self.assertEqual(event["keyframe_requests"], [1])
+            self.assertEqual(event["keyframes"], [0, 2])
+            self.assertEqual(event["verified_video_keyframes"], [2])
+
     def test_rebind_groups_simultaneous_and_overlapping_changes(self):
         changes = [dict(second=t, link=link) for t, link in [(3, "wifi"), (3, "a"), (3.4, "b"), (7, "a")]]
         frames = {i: i / 30 + 1 for i in range(120, 330)}

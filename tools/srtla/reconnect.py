@@ -45,7 +45,7 @@ def recover(args, profiles, report, lines, transport):
         try:
             result = transport(args, "trace", profiles, None, folder)
             event.update(status="drained", sent=result["sent"], received=result["received"])
-            for key in ("arrival_bytes_per_second", "sender_retransmits", "repair_requests",
+            for key in ("paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
                         "sender_drops", "max_gap_ms", "p95_ms"):
                 if key in result:
                     event[key] = result[key]
@@ -109,6 +109,9 @@ def measure(folder, epoch, event):
         with rates.open() as file:
             rows = list(csv.DictReader(file))
         if rows:
+            if "keyframe" in rows[0]:
+                event["keyframes"] = [int(row["frame"]) for row in rows if row["keyframe"] == "1"]
+                event["keyframe_requests"] = [int(row["frame"]) for row in rows if row["keyframe_requested"] == "1"]
             event.update(first_encoded_frame=int(rows[0]["frame"]), encoded_frames=len(rows),
                          encoded_ts_kbps=round(0.24 * sum(int(row["ts_bytes"]) for row in rows) / len(rows), 1))
     if not arrivals:
@@ -118,6 +121,8 @@ def measure(folder, epoch, event):
     sent = pictures(folder / "encoded.ts")
     received = pictures(folder / "received.ts")
     audio = audible(folder / "received.ts")
+    if "keyframes" in event:
+        event["verified_video_keyframes"] = [i for i in event["keyframes"] if i in sent and received.get(i) == sent[i]]
     good = {i: t for i, t in arrivals.items() if i in audio and i in sent and sent[i] == received.get(i)}
     event.update(verified_frames=len(good), arrived_frames=len(arrivals),
                  video_mismatch_frames=sum(i in sent and received.get(i) != sent[i] for i in arrivals),
@@ -201,6 +206,14 @@ def finish(args, profiles, report, lines):
             sessions.append({})
         status = event.get("reason", event["status"])
         lines.append(f"- {event['folder']} from {event['start_s']} to {event['end_s']} s — {status}")
+        if replay := event.get("paced_replay_stats"):
+            if replay["planned"]:
+                lines.append(f"  - Paced replay queued {replay['released']} of {replay['planned']} candidates. "
+                             f"{replay['expired']} expired, {replay['skipped']} skipped, {replay['cancelled']} cancelled.")
+        if "verified_video_keyframes" in event:
+            lines.append(f"  - {len(event['keyframe_requests'])} recovery requests. "
+                         f"{len(event['verified_video_keyframes'])} of {len(event['keyframes'])} encoded "
+                         "keyframes matched the decoded video at the receiver.")
         if "analysis_error" in event:
             lines.append(f"  - Media analysis failed for this attempt — {event['analysis_error']}")
     report.update(verified_timeline(sessions, args.seconds))

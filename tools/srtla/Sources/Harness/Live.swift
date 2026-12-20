@@ -10,6 +10,8 @@ struct HandshakeRtt {
 }
 
 final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
+    private static let keyframeRequest: UInt32 = 0x8000_0000
+    private static let keyframeReport: UInt32 = 0x4000_0000
     private let queue = DispatchQueue(label: "srtla.abr")
     private lazy var timer = SimpleTimer(queue: queue)
     private let target: UInt32
@@ -19,6 +21,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private let input: String
     private let folder: URL
     private let requestWord: Atomic<UInt32>
+    private let recoveryKeyframe = Atomic(false)
     private var bytes: Int64 = 0
     private var transport: Int64
     private var algorithm: AdaptiveBitrate?
@@ -60,6 +63,10 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     func adaptiveBitrateSetVideoStreamBitrate(bitrate: UInt32) {
         guard adaptive == nil else { return }
         requestWord.mutate { $0 = VideoTier.full.request(bitrate: min(bitrate, target)) }
+    }
+
+    func requestRecoveryKeyframe() {
+        recoveryKeyframe.mutate { $0 = true }
     }
 
     func start(client: SrtlaClient, stream: Stream, handshakeMs: Double) {
@@ -171,7 +178,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
         try Data().write(to: sent)
         let file = try FileHandle(forWritingTo: sent)
         let csv = folder.appendingPathComponent("bitrate.csv")
-        try Data("frame,target_kbps,ts_bytes,rtt_ms,in_flight,late_ms,tier\n".utf8).write(to: csv)
+        let columns = "frame,target_kbps,ts_bytes,rtt_ms,in_flight,late_ms,tier,keyframe_requested,keyframe\n"
+        try Data(columns.utf8).write(to: csv)
         let log = try FileHandle(forWritingTo: csv)
         try log.seekToEnd()
         try helper.run()
@@ -184,8 +192,16 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             if delay > 0 { Thread.sleep(forTimeInterval: Double(delay) / 1e6) }
             let word = requestWord.value
             let kbps = word & 0x00FF_FFFF
-            try request.fileHandleForWriting.write(contentsOf: word.bigEndian.data)
-            let size = try reply.fileHandleForReading.exact(4).getUInt32Be()
+            let video = word >> 24 != VideoTier.audio.rawValue
+            let requested = video && recoveryKeyframe.mutate { pending in
+                defer { pending = false }
+                return pending
+            }
+            let command = word | Live.keyframeReport | (requested ? Live.keyframeRequest : 0)
+            try request.fileHandleForWriting.write(contentsOf: command.bigEndian.data)
+            let header = try reply.fileHandleForReading.exact(4).getUInt32Be()
+            let keyframe = header & Live.keyframeRequest != 0
+            let size = header & ~Live.keyframeRequest
             guard size < 8_000_000, size % 188 == 0, size > 0 || word >> 24 != 0 else {
                 throw "Invalid encoded frame"
             }
@@ -193,7 +209,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             if i == first { start = clock.now }
             let late = i == first ? 0 : deadline.duration(to: clock.now).milliseconds
             let stats = stream.stats()
-            let line = "\(i),\(kbps),\(size),\(stats.msRtt),\(stats.pktFlightSize),\(late),\(word >> 24)\n"
+            let line = "\(i),\(kbps),\(size),\(stats.msRtt),\(stats.pktFlightSize),\(late),\(word >> 24),"
+                + "\(requested ? 1 : 0),\(keyframe ? 1 : 0)\n"
             try log.write(contentsOf: Data(line.utf8))
             if frame.isEmpty { continue }
             try file.write(contentsOf: frame)
