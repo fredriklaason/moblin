@@ -935,6 +935,29 @@ a building. The tethered phone returns at 15.6 s, followed by the primary
 phone at 16.4 s. The optional relay comes back at 16 s. For stationary or
 vehicle testing, the recorded 5G and Starlink routes remain available.
 
+#### Separating local Wi-Fi from upstream trouble
+
+Add `--hotspot-probes` to the walking command. The harness writes
+`attempt-1/hotspot-2.csv` for the second path and `hotspot-3.csv` for a
+tethered third path. The number is the one-based position in the trace.
+After each run the harness replays the offered bytes in `hops.csv` through
+separate copies of the radio queues. Every 100 ms it models two 64-byte
+echo requests and their replies. One goes to the local phone and the
+other through that phone to the far end. Each leg enters its queue when
+it arrives, even when cellular delay reorders it against a local echo.
+These probes consume capacity in the replay only. They never reach
+the network or feed back into the sender.
+
+Read `wifi` and `upstream` together. The classifier sees only reply times.
+Local RTT of at least 45 ms is slow. An extra 150 ms over the local RTT
+is slow upstream. A `down` at 300 ms locally or 450 ms end to end means
+no sufficiently fresh reply. A full queue can produce the same result
+as lost service. Ages refer to the send time of the latest answered
+probe. Upstream is unknown when Wi-Fi is impaired or until fresh evidence
+or a timeout after local recovery. A healthy local reply can narrow the
+fault to somewhere beyond the phone, including the remote server.
+The harness does not establish which carrier failed.
+
 ### Sweeping SRT latency on changing uplinks
 
 From `tools/srtla`, generate a 24-second walk with two or three links.
@@ -983,6 +1006,8 @@ All new controls are opt-in. The app defaults are unchanged.
 | Change | Behavior | Evidence |
 | --- | --- | --- |
 | Add `--second-chance` | On stalled ACKs, repeated loss or re-registration, reconsider previously retransmitted packets with time left before playout. At most one extra retry per packet, four per event and eight in a burst, refilling at 16 per second. | `second_chance_sent` only counts extra sends. Registration replay and confirmed routing remain independent. |
+| Add `--gradual-rejoin` | On a previously productive path, limit outstanding probes after stalls or re-registration. Start at 12 and grow toward 24 and 48 with fresh path ACKs. Repeated failures slow recovery. Keep the path available if every alternative is stalled. | `rejoin_stats` counts activations, evidence, completions and individual deferred selections. |
+| Add `--second-chance --priority-retries` | With a live encoder, rank keyframe packets ahead of audio and then video, most urgent first within a class. Require half an RTT plus 30 ms before playout. Recheck at send time. Limit to six per event, two non-keyframe, 12 in a burst and 24 per second on refill. | `keyframe_retries` is a subset of `second_chance_sent`. Both variants use the encoder's keyframe flag and the MPEG-TS audio and video PIDs. |
 | Add `--adaptive-health` | Reduce a path's score for loss under queue pressure or large RTT variation. Set aside paths with packets in flight and prolonged silence. Keep the ordinary stall checks and fallback path. | Compare per-link traffic in `timeline.csv` and retries in `packets.csv`. |
 | Replace Surge with `--abr accelerated` | After a severe cut, require at least one second of low pressure and sufficient estimated send rate before a larger step. Back off after an overshoot. | Search `attempt-1/stream.log` for `ABR accelerated step` and `ABR accelerated overshoot`. |
 | Replace Surge with `--abr catchup` | Keep Surge and allow a 40% step toward the prior ceiling when the one-second rate estimate lags a sustained recovery. Cap the step by the current send-rate estimate and pause to observe feedback. | Search for `ABR catchup step` and compare against `bitrate.csv`. Neither controller can observe true available capacity. |
@@ -998,6 +1023,47 @@ The guard uses the encoded reference and the test tone. It cannot run on
 an ordinary player without those inputs. The sender receives no feedback
 from this offline analysis. A clean transport match also says nothing about
 the picture quality lost during encoding.
+
+For a paired comparison, keep `--confirmed-retries` and `--rapid-registration`
+on for every policy. Run with ordinary retries, `--second-chance` and
+`--second-chance --priority-retries`, then repeat each with `--gradual-rejoin`.
+Use a distinct output directory for each run. Keep the same seed, source,
+target, rebind schedule and route for each comparison. Priority mode also
+changes the retry budget, scan depth and timing, so the comparison measures
+the entire policy. Use `compare_recovery.py --latency-sweep` for paired seeds.
+
+### Receiver-only checks
+
+Use the received stream on its own for offline diagnosis. The default
+clock is the harness's 30 fps with a one-second timestamp offset. For
+other fixed-rate sources set `--fps` and `--origin`. The analyzer expects
+both audio and video. Only supply `--frames` if you know the full timeline.
+Otherwise it reports internal gaps and cannot infer missing ends.
+
+```sh
+python3 receiver_health.py "$out/attempt-1/received.ts" --summary
+python3 score_receiver.py "$out" --controls --clear-frames 3 6 9 15 30 > "$out/receiver.csv"
+```
+
+Omit `--summary` for frame indices, inclusive intervals and audio events.
+`visible` combines timestamp gaps, corruption and decoder warnings,
+near-identical pictures surrounded by motion, and audio gaps or abrupt
+digital silence. `impaired` also flags possible prediction damage until
+the next clean keyframe. Decoder warning timestamps are approximate.
+Quiet passages, genuinely still shots and encoder freezes can be ambiguous.
+The tool decodes a whole capture with FFmpeg and looks ahead to identify
+freezes and silence. Use short captures for this retrospective check.
+
+The second command evaluates each alert set against verified decoded
+pictures and test audio from a reconnect run. It excludes pre-encode
+startup. The harness stores verified frame ranges as half-open pairs
+in `recovery.json`. Older captures need the original arrival log and both
+streams to reconstruct those ranges. `--controls` scans the clean encode
+independently. The last columns measure the cost of hiding the live feed
+after nine flagged frames at the 800/2000 setting. Compare `remaining_damage`
+and `hidden_good` in frames for each wait. This replay assigns alerts to
+media timestamps and excludes detection and switching latency. It does
+not drive a live switcher.
 
 ## Long runs
 

@@ -111,7 +111,7 @@ def delivery_rates(sizes, seconds):
     return [(sizes[i] if i < len(sizes) else 0) * 8 / 1000 for i in range(seconds)]
 
 
-def media_guard(states, rates, first_frame, verified):
+def media_guard(states, rates, first_frame, verified, clear_frames=30):
     good = bad = displayed = damaged = hidden = high_rate_bad = 0
     blocked = False
     events = []
@@ -132,7 +132,7 @@ def media_guard(states, rates, first_frame, verified):
         if not blocked and bad == 9:
             blocked = True
             events.append((frame + 1, "hide"))
-        elif blocked and good == 30:
+        elif blocked and good == clear_frames:
             blocked = False
             events.append((frame + 1, "clear"))
     return dict(verified_live_frames=displayed, unverified_live_frames=damaged,
@@ -171,7 +171,8 @@ def match_runs(runs, recovery=False, grid=False, latency_sweep=False):
             route = (folder / (run["scenario"] + ".csv")).read_bytes()
         seed = report["seed"]
         mode = report["mode"] + ("+refresh" if report.get("refresh_registration") else "")
-        for key, label in (("second_chance", "second-chance"), ("adaptive_health", "adaptive-health"),
+        for key, label in (("priority_retries", "priority-retries"), ("gradual_rejoin", "gradual-rejoin"),
+                           ("second_chance", "second-chance"), ("adaptive_health", "adaptive-health"),
                            ("media_recovery", "media-recovery"), ("paced_replay", "paced-replay"), ("recovery_keyframes", "recovery-idr"),
                            ("link_replay", "link-replay"), ("hybrid_keyframes", "hybrid-idr"),
                            ("capacity_replay", "capacity-replay"), ("settled_keyframes", "settled-idr"),

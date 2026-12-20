@@ -121,6 +121,7 @@ class SrtDataPacket {
     fileprivate var secondChanceUsed = false
     fileprivate var secondChancePending = false
     var containsAudio: Bool = false
+    var containsKeyframe: Bool = false
 
     init(payload: UnsafeRawBufferPointer) {
         let packetSize = srtDataPacketHeaderSize + payload.count
@@ -250,6 +251,111 @@ struct SrtSecondChance {
         if !result.isEmpty {
             triggers += 1
             selected += result.count
+        }
+        return result
+    }
+
+    private mutating func refill(now: ContinuousClock.Instant) {
+        if let lastRefill {
+            let elapsed = max(0, lastRefill.duration(to: now).seconds)
+            credit = min(Self.maximumBurst, credit + elapsed * Self.refillPerSecond)
+        }
+        lastRefill = now
+    }
+}
+
+struct SrtPriorityRetryCandidate {
+    let sequenceNumber: UInt32
+    let createdAt: ContinuousClock.Instant
+    let retransmittedAt: ContinuousClock.Instant
+    let isKeyframe: Bool
+    let isAudio: Bool
+}
+
+struct SrtPriorityRetry {
+    static let maximumBurst = 12.0
+    static let refillPerSecond = 24.0
+    static let maximumPerEvent = 6
+    static let maximumNonKeyframePerEvent = 2
+    static let maximumScanned = 1024
+    static let minimumSinceRetryUs: Int64 = 30000
+    static let maximumJitterAllowanceUs: Int64 = 50000
+    static let deadlineMarginUs: Int64 = 30000
+    static let sendShare = 4
+    private var credit = maximumBurst
+    private var lastRefill: ContinuousClock.Instant?
+    private(set) var triggers = 0
+    private(set) var selected = 0
+    private(set) var selectedKeyframes = 0
+
+    static func minimumSinceRetryUs(rttUs: UInt32) -> Int64 {
+        let rtt = Int64(rttUs)
+        return max(minimumSinceRetryUs, rtt + min(rtt / 2, maximumJitterAllowanceUs))
+    }
+
+    static func remainingUs(ageUs: Int64, rttUs: UInt32, latencyMs: UInt16) -> Int64 {
+        Int64(latencyMs) * 1000 - Int64(rttUs) / 2 - deadlineMarginUs - ageUs
+    }
+
+    static func isEligible(ageUs: Int64, sinceRetryUs: Int64, rttUs: UInt32, latencyMs: UInt16) -> Bool {
+        guard rttUs > 0 else {
+            return false
+        }
+        guard sinceRetryUs >= minimumSinceRetryUs(rttUs: rttUs) else {
+            return false
+        }
+        return remainingUs(ageUs: ageUs, rttUs: rttUs, latencyMs: latencyMs) > 0
+    }
+
+    static func quota(packetsToSend: Int) -> Int {
+        max(1, packetsToSend / sendShare)
+    }
+
+    mutating func select(candidates: some Sequence<SrtPriorityRetryCandidate>,
+                         now: ContinuousClock.Instant,
+                         rttUs: UInt32,
+                         latencyMs: UInt16) -> [UInt32]
+    {
+        refill(now: now)
+        guard credit >= 1 else {
+            return []
+        }
+        var ranked: [(rank: Int, remainingUs: Int64, candidate: SrtPriorityRetryCandidate)] = []
+        for candidate in candidates.prefix(Self.maximumScanned) {
+            let ageUs = candidate.createdAt.duration(to: now).microseconds
+            let sinceRetryUs = candidate.retransmittedAt.duration(to: now).microseconds
+            guard Self.isEligible(ageUs: ageUs, sinceRetryUs: sinceRetryUs, rttUs: rttUs, latencyMs: latencyMs)
+            else {
+                continue
+            }
+            let rank = candidate.isKeyframe ? 0 : candidate.isAudio ? 1 : 2
+            ranked.append((rank, Self.remainingUs(ageUs: ageUs, rttUs: rttUs, latencyMs: latencyMs), candidate))
+        }
+        ranked.sort {
+            $0.rank != $1.rank ? $0.rank < $1.rank : $0.remainingUs < $1.remainingUs
+        }
+        var result: [UInt32] = []
+        var nonKeyframes = 0
+        var keyframes = 0
+        for entry in ranked {
+            guard result.count < Self.maximumPerEvent, credit >= 1 else {
+                break
+            }
+            if !entry.candidate.isKeyframe {
+                guard nonKeyframes < Self.maximumNonKeyframePerEvent else {
+                    break
+                }
+                nonKeyframes += 1
+            } else {
+                keyframes += 1
+            }
+            credit -= 1
+            result.append(entry.candidate.sequenceNumber)
+        }
+        if !result.isEmpty {
+            triggers += 1
+            selected += result.count
+            selectedKeyframes += keyframes
         }
         return result
     }
@@ -641,6 +747,10 @@ class SrtSender: @unchecked Sendable {
     private let secondChance: Bool
     private var secondChancePolicy = SrtSecondChance()
     private(set) var secondChanceCount = 0
+    private let priorityRetries: Bool
+    private var priorityRetryPolicy = SrtPriorityRetry()
+    private var prioritySequenceNumbersToRetransmit: OrderedSet<UInt32> = []
+    private(set) var keyframeRetryCount = 0
 
     init(streamId: String?,
          latency: UInt16,
@@ -650,9 +760,11 @@ class SrtSender: @unchecked Sendable {
          retryHandshake: Bool = false,
          bandwidthAware: Bool = false,
          capacityReplay: Bool = false,
-         secondChance: Bool = false)
+         secondChance: Bool = false,
+         priorityRetries: Bool = false)
     {
         self.secondChance = secondChance
+        self.priorityRetries = priorityRetries
         self.capacityReplay = capacityReplay
         self.retryHandshake = retryHandshake
         self.bandwidthAware = bandwidthAware || capacityReplay
@@ -701,9 +813,6 @@ class SrtSender: @unchecked Sendable {
     func enqueue(packet: SrtDataPacket, now: ContinuousClock.Instant) {
         guard state == .connected else {
             return
-        }
-        if !experimental {
-            packet.containsAudio = true
         }
         packet.setHeader(sequenceNumber: getNextSequenceNumber(),
                          now: now,
@@ -808,6 +917,10 @@ class SrtSender: @unchecked Sendable {
         guard secondChance, !packetsInFlight.isEmpty else {
             return
         }
+        if priorityRetries {
+            tryPriorityRetry(now: now)
+            return
+        }
         let candidates = packetsInFlight.prefix(SrtSecondChance.maximumScanned).lazy
             .filter { [self] in
                 !$0.secondChanceUsed && !isQueuedForRetransmission($0.sequenceNumber)
@@ -834,9 +947,62 @@ class SrtSender: @unchecked Sendable {
         }
     }
 
+    private func tryPriorityRetry(now: ContinuousClock.Instant) {
+        let candidates = packetsInFlight.prefix(SrtPriorityRetry.maximumScanned).lazy
+            .filter { [self] in
+                !$0.secondChanceUsed && !isQueuedForRetransmission($0.sequenceNumber)
+            }
+            .compactMap { packet -> SrtPriorityRetryCandidate? in
+                guard let retransmittedAt = packet.retransmittedAt else {
+                    return nil
+                }
+                return SrtPriorityRetryCandidate(sequenceNumber: packet.sequenceNumber,
+                                                 createdAt: packet.createdAt,
+                                                 retransmittedAt: retransmittedAt,
+                                                 isKeyframe: packet.containsKeyframe,
+                                                 isAudio: packet.containsAudio)
+            }
+        let selected = priorityRetryPolicy.select(candidates: candidates,
+                                                  now: now,
+                                                  rttUs: rttUs,
+                                                  latencyMs: latency)
+        for sequenceNumber in selected {
+            guard let packet = packetsInFlightBySequenceNumber[sequenceNumber] else {
+                continue
+            }
+            packet.secondChanceUsed = true
+            prioritySequenceNumbersToRetransmit.append(sequenceNumber)
+        }
+    }
+
+    private func sendPriorityRetryIfNeeded(now: ContinuousClock.Instant) -> Bool {
+        while !prioritySequenceNumbersToRetransmit.isEmpty {
+            let sequenceNumber = prioritySequenceNumbersToRetransmit.removeFirst()
+            guard let packet = packetsInFlightBySequenceNumber[sequenceNumber],
+                  let retry = packet.retransmittedAt,
+                  SrtPriorityRetry.isEligible(ageUs: packet.createdAt.duration(to: now).microseconds,
+                                              sinceRetryUs: retry.duration(to: now).microseconds,
+                                              rttUs: rttUs, latencyMs: latency)
+            else {
+                continue
+            }
+            packet.retransmittedAt = now
+            packet.setRetransmissionBit()
+            secondChanceCount += 1
+            if packet.containsKeyframe {
+                keyframeRetryCount += 1
+            }
+            pktRetransTotal += 1
+            outputPacket(packet: packet.data)
+            return true
+        }
+        return false
+    }
+
     private func isQueuedForRetransmission(_ sequenceNumber: UInt32) -> Bool {
         audioSequenceNumbersToRetransmit.contains(sequenceNumber)
             || videoSequenceNumbersToRetransmit.contains(sequenceNumber)
+            || prioritySequenceNumbersToRetransmit.contains(sequenceNumber)
     }
 
     private func observedPacketRate() -> Double {
@@ -919,6 +1085,8 @@ class SrtSender: @unchecked Sendable {
         var numberOfPacketsToSend = numberOfPacketsToRetransmit() + packetsToSend.count
         numberOfPacketsToSend = max(numberOfPacketsToSend / 10, min(numberOfPacketsToSend, 10))
         var numberOfRetransmittedPackets = 0
+        var numberOfPriorityRetries = 0
+        let priorityRetryQuota = SrtPriorityRetry.quota(packetsToSend: numberOfPacketsToSend)
         for _ in 0 ..< numberOfPacketsToSend {
             if !experimental || (numberOfRetransmittedPackets < (numberOfPacketsToSend + 1) / 2) {
                 if retransmitPacketIfNeeded(sequenceNumbers: &audioSequenceNumbersToRetransmit, now: now) {
@@ -926,6 +1094,11 @@ class SrtSender: @unchecked Sendable {
                     continue
                 }
                 if retransmitPacketIfNeeded(sequenceNumbers: &videoSequenceNumbersToRetransmit, now: now) {
+                    numberOfRetransmittedPackets += 1
+                    continue
+                }
+                if priorityRetries, numberOfPriorityRetries < priorityRetryQuota, sendPriorityRetryIfNeeded(now: now) {
+                    numberOfPriorityRetries += 1
                     numberOfRetransmittedPackets += 1
                     continue
                 }
@@ -964,6 +1137,9 @@ class SrtSender: @unchecked Sendable {
             packet.setRetransmissionBit()
             if secondChancePending {
                 secondChanceCount += 1
+                if packet.containsKeyframe {
+                    keyframeRetryCount += 1
+                }
             }
             pktRetransTotal += 1
             outputPacket(packet: packet.data)
@@ -1282,7 +1458,7 @@ class SrtSender: @unchecked Sendable {
             return
         }
         packet.secondChancePending = extra
-        if packet.containsAudio {
+        if !experimental || packet.containsAudio {
             audioSequenceNumbersToRetransmit.append(sequenceNumber)
         } else {
             videoSequenceNumbersToRetransmit.append(sequenceNumber)
@@ -1299,5 +1475,6 @@ class SrtSender: @unchecked Sendable {
 
     private func numberOfPacketsToRetransmit() -> Int {
         audioSequenceNumbersToRetransmit.count + videoSequenceNumbersToRetransmit.count
+            + prioritySequenceNumbersToRetransmit.count
     }
 }

@@ -253,7 +253,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             try log.write(contentsOf: Data(line.utf8))
             if frame.isEmpty { continue }
             try file.write(contentsOf: frame)
-            srtlaClientQueue.async { stream.frame(frame, us: us) }
+            srtlaClientQueue.async { stream.frame(frame, us: us, keyframe: keyframe) }
         }
         try file.close()
         try log.close()

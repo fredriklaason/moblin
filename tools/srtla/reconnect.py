@@ -5,6 +5,7 @@ import subprocess
 import time
 from collections import Counter
 
+from hotspot import replay as replay_hotspot
 from switcher import recovery_switches
 
 
@@ -49,7 +50,8 @@ def recover(args, profiles, report, lines, transport):
         try:
             result = transport(args, "trace", profiles, None, folder)
             event.update(status="drained", sent=result["sent"], received=result["received"])
-            for key in ("second_chance_sent", "keyframe_stats", "paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
+            for key in ("rejoin_stats", "keyframe_retries", "second_chance_sent",
+                        "keyframe_stats", "paced_replay_stats", "arrival_bytes_per_second", "sender_retransmits", "repair_requests",
                         "sender_drops", "max_gap_ms", "p95_ms"):
                 if key in result:
                     event[key] = result[key]
@@ -131,6 +133,7 @@ def measure(folder, epoch, event):
     event.update(verified_frames=len(good), arrived_frames=len(arrivals),
                  video_mismatch_frames=sum(i in sent and received.get(i) != sent[i] for i in arrivals),
                  missing_tone_frames=sum(i not in audio for i in arrivals))
+    event["verified_ranges"] = [[a, b + 1] for a, b in verified_runs(good, 0, float("inf"))]
     event["first_verified_s"] = sustained(good, 0, float("inf"))
     return good
 
@@ -275,7 +278,10 @@ def finish(args, profiles, report, lines):
     attempts = report["attempts"]
     for event in attempts:
         try:
-            sessions.append(measure(args.out / event["folder"], args.epoch, event))
+            folder = args.out / event["folder"]
+            if report.get("hotspot_probes") and (folder / "hops.csv").exists():
+                replay_hotspot(folder, profiles, args.seed, event["start_s"], min(args.seconds, event["end_s"]))
+            sessions.append(measure(folder, args.epoch, event))
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             event["analysis_error"] = str(exc)
             sessions.append({})
@@ -294,7 +300,11 @@ def finish(args, profiles, report, lines):
                              f"2000 kbps. A simulated decoder guard would add {guard['additional_clip_frames'] / 30:.2f} s "
                              f"of clips and leave {guard['unverified_live_frames'] / 30:.2f} s of damaged live A/V.")
         if report.get("second_chance"):
-            lines.append(f"  - Sent {event.get('second_chance_sent', 0)} second-chance retransmissions.")
+            lines.append(f"  - Sent {event.get('second_chance_sent', 0)} second-chance retransmissions, "
+                         f"including {event.get('keyframe_retries', 0)} packets from keyframe batches.")
+        if report.get("gradual_rejoin") and (stats := event.get("rejoin_stats")):
+            lines.append(f"  - Gradual rejoin started {stats.get('activations', 0)} times, completed "
+                         f"{stats.get('completions', 0)} times and deferred {stats.get('deferredSelections', 0)} selections.")
         if report.get("media_recovery"):
             lines.append(f"  - Requested {event.get('keyframe_stats', {}).get('damage', 0)} damage-triggered keyframes.")
         if report.get("hybrid_keyframes") and (stats := event.get("keyframe_stats")):

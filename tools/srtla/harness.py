@@ -20,6 +20,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from field import credits
+from hotspot import replay as replay_hotspot
 from packets import PacketTrace, missing_evidence
 from radio import Direction, Tether, TetherDirection, read_trace, roam
 from quality import compare, availability, measure_tone
@@ -397,7 +398,7 @@ def transport(args, scenario, profiles, counts, folder):
     folder.mkdir(exist_ok=True)
     source = media_source(args)
     output = folder / "received.ts"
-    for artifact in ("hops.csv", "setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
+    for artifact in ("hotspot-1.csv", "hotspot-2.csv", "hotspot-3.csv", "hops.csv", "setup.csv", "standby.log", "rebind.json", "rebind.csv", "arrivals.csv", "adaptive.csv", "packets.csv", "missing.csv", "quality.json", "comparison.png", "quality.log", "quality.csv", "encoded.ts", "bitrate.csv", "received.ts", "decode.log", "audio.log", "timeline.csv", "delivery.csv"):
         (folder / artifact).unlink(missing_ok=True)
     with ExitStack() as stack:
         links = [stack.enter_context(socket.socket(type=socket.SOCK_DGRAM)) for _ in range(len(profiles) or 2)]
@@ -410,6 +411,8 @@ def transport(args, scenario, profiles, counts, folder):
         env["HARNESS_HANDSHAKE"] = str(int(args.retry_handshake))
         env["HARNESS_GROUP"] = str(int(args.recover_group))
         env["HARNESS_RESUME_REPAIR"] = str(int(args.resume_repair or args.paced_replay or args.capacity_replay or args.link_replay))
+        env["HARNESS_GRADUAL_REJOIN"] = str(int(args.gradual_rejoin))
+        env["HARNESS_PRIORITY_RETRIES"] = str(int(args.priority_retries))
         env["HARNESS_SECOND_CHANCE"] = str(int(args.second_chance))
         env["HARNESS_ADAPTIVE_HEALTH"] = str(int(args.adaptive_health))
         env["HARNESS_MEDIA_RECOVERY"] = str(int(args.media_recovery))
@@ -449,6 +452,8 @@ def transport(args, scenario, profiles, counts, folder):
                 except PermissionError:
                     if proc.poll() is None:
                         proc.kill()
+    if args.hotspot_probes and not args.reconnect:
+        replay_hotspot(folder, profiles, args.seed, 0, args.seconds)
     return result
 
 
@@ -544,6 +549,9 @@ def main():
     choice.add_argument("--trace", type=Path)
     choice.add_argument("--soak", action="store_true")
     registration = parser.add_mutually_exclusive_group()
+    parser.add_argument("--gradual-rejoin", action="store_true", help="Limit returning paths until their probes are acknowledged")
+    parser.add_argument("--priority-retries", action="store_true", help="Prioritize keyframes and audio within the retry budget")
+    parser.add_argument("--hotspot-probes", action="store_true", help="Estimate Wi-Fi and upstream health using simulated echo replies")
     parser.add_argument("--second-chance", action="store_true", help="Retry overdue retransmissions within playout budget")
     parser.add_argument("--adaptive-health", action="store_true", help="Score path loss, RTT variation and silence")
     parser.add_argument("--media-recovery", action="store_true", help="Request a keyframe after probable frame damage")
@@ -595,6 +603,10 @@ def main():
     args = parser.parse_args()
     if args.media_recovery and not args.recovery_keyframes:
         parser.error("--media-recovery requires --recovery-keyframes")
+    if args.gradual_rejoin and args.mode not in ("retry", "failover", "guarded", "repair"):
+        parser.error("--gradual-rejoin requires link health tracking")
+    if args.priority_retries and not (args.second_chance and args.abr):
+        parser.error("--priority-retries requires --second-chance and --abr")
     if args.second_chance and args.mode == "experimental":
         parser.error("--second-chance requires the Swift sender")
     if args.adaptive_health and args.mode not in ("retry", "failover", "guarded", "repair"):
@@ -667,6 +679,8 @@ def main():
             parser.error(str(exc))
     if not 3 <= args.seconds <= (28800 if args.soak or args.trace else 3600) or not 120 <= args.latency <= 10000:
         parser.error("Use up to 3600 seconds per built-in route or 28800 for traces, and 120–10000 ms latency")
+    if args.hotspot_probes and not any(isinstance(rows, Tether) for links in profiles.values() for rows in links.values()):
+        parser.error("--hotspot-probes requires a trace with a .wifi tether")
     if args.expire_link is not None and args.expire_link not in profiles["trace"]:
         parser.error("--expire-link must name a link in the trace")
     if args.rebind:
@@ -711,7 +725,8 @@ def main():
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     results = []
-    report = dict(second_chance=args.second_chance, adaptive_health=args.adaptive_health,
+    report = dict(gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,
+                  hotspot_probes=args.hotspot_probes, second_chance=args.second_chance, adaptive_health=args.adaptive_health,
                   media_recovery=args.media_recovery, low_delay_retries=args.low_delay_retries,
                   confirmed_retries=args.confirmed_retries, early_failover=args.early_failover,
                   link_replay=args.link_replay, hybrid_keyframes=args.hybrid_keyframes,

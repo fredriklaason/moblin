@@ -153,6 +153,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
     private let preferAlternateRetransmissions: Bool
     private var lostPaths: SrtlaLostPathCache?
     private let passThrough: Bool
+    private let gradualRejoin: Bool
+    private var retiredRejoinStats: [String: Int] = [:]
     private var connectTimer = SimpleTimer(queue: srtlaClientQueue)
     private var state: State = .idle {
         didSet {
@@ -197,8 +199,10 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         preferConfirmedRetransmissions: Bool? = nil,
         earlyFailover: Bool = false,
         lowDelayRetries: Bool = false,
-        adaptiveHealth: Bool = false
+        adaptiveHealth: Bool = false,
+        gradualRejoin: Bool = false
     ) {
+        self.gradualRejoin = gradualRejoin && !passThrough
         self.adaptiveHealth = adaptiveHealth && !passThrough
         self.lowDelayRetries = lowDelayRetries
         self.earlyFailover = earlyFailover
@@ -388,6 +392,18 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         }
     }
 
+    func rejoinStats() -> [String: Int] {
+        srtlaClientQueue.sync {
+            var stats = retiredRejoinStats
+            stats["active"] = 0
+            for connection in remoteConnections {
+                stats.merge(connection.rejoinStats()) { $0 + $1 }
+            }
+            stats["enabled"] = gradualRejoin ? 1 : 0
+            return stats
+        }
+    }
+
     func getTotalByteCount() -> Int64 {
         srtlaClientQueue.sync {
             totalByteCount
@@ -515,11 +531,15 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         connection.adaptiveRegistration = adaptiveRegistration
         connection.rapidRegistration = rapidRegistration
         connection.estimateCapacity = estimateLinkCapacity
+        connection.rejoin = gradualRejoin ? SrtlaRejoinGate() : nil
         connection.delegate = self
         connection.start(host: host, port: port)
     }
 
     private func stopRemote(connection: RemoteConnection) {
+        var retired = connection.rejoinStats()
+        retired.removeValue(forKey: "active")
+        retiredRejoinStats.merge(retired) { $0 + $1 }
         connection.stop(reason: "Stopping stream")
         connection.delegate = nil
     }
@@ -658,7 +678,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
                 return SrtlaRemoteCandidate(score: score, deferred: false)
             }
             let deferred = isSrtlaPathDeferred(
-                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
+                stalled: connection.rejoinDeferred(now: .now)
+                    || connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
                     || connection.isDead(now: .now),
                 awaitingRegistration: connection.awaitingRegistration,
                 preferConfirmed: preferConfirmed
@@ -676,7 +697,8 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         return selectSrtlaRetransmissionPath(links: remoteConnections) { connection in
             let score = connection.score()
             let stalled = score >= 0 && isSrtlaPathDeferred(
-                stalled: connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
+                stalled: connection.rejoinDeferred(now: .now)
+                    || connection.health?.isStalled(now: .now, rtt: connection.rtt) == true
                     || connection.isDead(now: .now),
                 awaitingRegistration: connection.awaitingRegistration,
                 preferConfirmed: preferConfirmed

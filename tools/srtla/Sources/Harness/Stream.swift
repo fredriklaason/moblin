@@ -1,6 +1,20 @@
 import Foundation
 import Network
 
+func classifyLivePayload(_ bytes: UnsafeRawBufferPointer, keyframe: Bool) -> (audio: Bool, keyframe: Bool) {
+    var audio = false
+    var video = false
+    for offset in stride(from: 0, to: bytes.count, by: 188) {
+        guard offset + 188 <= bytes.count, bytes[offset] == 0x47, bytes[offset + 3] & 0x10 != 0 else {
+            continue
+        }
+        let pid = Int(bytes[offset + 1] & 0x1F) << 8 | Int(bytes[offset + 2])
+        audio = audio || pid == 0x101
+        video = video || pid == 0x100
+    }
+    return (audio, keyframe && video)
+}
+
 struct KeyframeRecovery {
     let latencyMs: Int64
     let settled: Bool
@@ -153,7 +167,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
         ] ?? (secondChance && !replay ? false : nil),
         earlyFailover: ProcessInfo.processInfo.environment["HARNESS_EARLY_FAILOVER"] == "1",
         lowDelayRetries: ProcessInfo.processInfo.environment["HARNESS_LOW_DELAY_RETRIES"] == "1",
-        adaptiveHealth: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_HEALTH"] == "1"
+        adaptiveHealth: ProcessInfo.processInfo.environment["HARNESS_ADAPTIVE_HEALTH"] == "1",
+        gradualRejoin: ProcessInfo.processInfo.environment["HARNESS_GRADUAL_REJOIN"] == "1"
     )
 
     init(workload: Workload, live: Live?, latency: UInt16, mode: String) {
@@ -176,7 +191,8 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
                            retryHandshake: ProcessInfo.processInfo.environment["HARNESS_HANDSHAKE"] == "1",
                            bandwidthAware: ProcessInfo.processInfo.environment["HARNESS_PACED_REPLAY"] == "1",
                            capacityReplay: ProcessInfo.processInfo.environment["HARNESS_CAPACITY_REPLAY"] == "1",
-                           secondChance: secondChance)
+                           secondChance: secondChance,
+                           priorityRetries: ProcessInfo.processInfo.environment["HARNESS_PRIORITY_RETRIES"] == "1")
         sender.delegate = self
     }
 
@@ -269,14 +285,20 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func sourceTimes() -> [Int] { srtlaClientQueue.sync { times } }
 
-    func frame(_ bytes: Data, us: Int) {
+    func frame(_ bytes: Data, us: Int, keyframe: Bool) {
         let now = ContinuousClock.now
         bytes.withUnsafeBytes { buffer in
             for offset in stride(from: 0, to: buffer.count, by: 1316) {
                 let part = UnsafeRawBufferPointer(rebasing: buffer[offset ..< min(offset + 1316, buffer.count)])
                 times.append(us)
                 enqueued.append(DispatchTime.now().uptimeNanoseconds)
-                sender.enqueue(packet: sender.newDataPacket(payload: part), now: now)
+                let packet = sender.newDataPacket(payload: part)
+                if secondChance {
+                    let content = classifyLivePayload(part, keyframe: keyframe)
+                    packet.containsKeyframe = content.keyframe
+                    packet.containsAudio = content.audio
+                }
+                sender.enqueue(packet: packet, now: now)
             }
         }
         sender.send(now: now)
@@ -317,6 +339,14 @@ final class Stream: SrtlaDelegate, SrtSenderDelegate, @unchecked Sendable {
 
     func repairSuppressed() -> Int {
         srtlaClientQueue.sync { sender.repairSuppressed }
+    }
+
+    func rejoinStats() -> [String: Int] {
+        client.rejoinStats()
+    }
+
+    func keyframeRetryCount() -> Int {
+        srtlaClientQueue.sync { sender.keyframeRetryCount }
     }
 
     func secondChanceCount() -> Int {

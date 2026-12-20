@@ -14,6 +14,8 @@ class LabTests(unittest.TestCase):
     def test_recovery_experiments_require_compatible_modes(self):
         for flags, message in [
             (["--second-chance", "--mode", "experimental"], "requires the Swift sender"),
+            (["--priority-retries"], "requires --second-chance and --abr"),
+            (["--gradual-rejoin"], "requires link health tracking"),
             (["--adaptive-health"], "requires link health tracking"),
             (["--media-recovery"], "requires --recovery-keyframes"),
             (["--low-delay-retries"], "requires a mode with alternate retransmissions"),

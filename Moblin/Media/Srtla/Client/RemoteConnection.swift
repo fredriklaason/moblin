@@ -334,7 +334,155 @@ struct SrtlaAdaptiveLinkHealth {
     }
 }
 
+enum SrtlaRejoinTrigger {
+    case stall
+    case reregistration
+}
+
+struct SrtlaRejoinGate {
+    private let probeFloor = 12
+    private let stallPackets = 12
+    private let baseEvidence = 3
+    private let maximumFlaps = 3
+    private let flapWindow = Duration.seconds(10)
+    private let settleTime = Duration.seconds(3)
+    private(set) var hasDelivered = false
+    private var pendingSince: ContinuousClock.Instant?
+    private var sentSinceDelivery = 0
+    private var recoveringSince: ContinuousClock.Instant?
+    private var lastTrigger: ContinuousClock.Instant?
+    private(set) var flaps = 0
+    private(set) var evidence = 0
+    private var probes: [UInt32: ContinuousClock.Instant] = [:]
+    private(set) var stats: [String: Int] = [:]
+
+    var isRecovering: Bool {
+        recoveringSince != nil
+    }
+
+    var budget: Int {
+        probeFloor << min(max(evidence - flaps, 0), 4)
+    }
+
+    var outstandingProbes: Int {
+        probes.count
+    }
+
+    private func stallLimit(rtt: Int) -> Duration {
+        .milliseconds(max(400, 2 * rtt + 150))
+    }
+
+    private func probeExpiry(rtt: Int) -> Duration {
+        .milliseconds(max(500, 2 * rtt + 250))
+    }
+
+    private mutating func count(_ key: String) {
+        stats[key, default: 0] += 1
+    }
+
+    mutating func recordSend(sn: UInt32, now: ContinuousClock.Instant) {
+        if pendingSince == nil {
+            pendingSince = now
+        }
+        sentSinceDelivery += 1
+        if recoveringSince != nil {
+            probes[sn] = now
+            count("probes")
+        }
+    }
+
+    mutating func recordLoss(sn: UInt32) {
+        probes.removeValue(forKey: sn)
+    }
+
+    mutating func recordAck(sns: [UInt32], now: ContinuousClock.Instant) {
+        guard !sns.isEmpty else {
+            return
+        }
+        hasDelivered = true
+        pendingSince = nil
+        sentSinceDelivery = 0
+        guard let since = recoveringSince else {
+            return
+        }
+        var fresh = false
+        for sn in sns where probes.removeValue(forKey: sn) != nil {
+            fresh = true
+        }
+        guard fresh else {
+            return
+        }
+        evidence += 1
+        count("evidence")
+        if evidence >= baseEvidence + flaps || since.duration(to: now) >= settleTime {
+            complete()
+        }
+    }
+
+    mutating func resetFlight() {
+        pendingSince = nil
+        sentSinceDelivery = 0
+        probes.removeAll()
+    }
+
+    mutating func noteRefresh(now: ContinuousClock.Instant) {
+        guard recoveringSince == nil, sentSinceDelivery >= stallPackets else {
+            return
+        }
+        trigger(.reregistration, now: now)
+    }
+
+    mutating func trigger(_ kind: SrtlaRejoinTrigger, now: ContinuousClock.Instant) {
+        guard hasDelivered else {
+            return
+        }
+        if let lastTrigger, lastTrigger.duration(to: now) < flapWindow {
+            flaps = min(flaps + 1, maximumFlaps)
+            count("flaps")
+        } else {
+            flaps = 0
+        }
+        lastTrigger = now
+        recoveringSince = now
+        evidence = 0
+        probes.removeAll()
+        count("activations")
+        count(kind == .stall ? "stallActivations" : "reregistrationActivations")
+    }
+
+    mutating func isDeferred(now: ContinuousClock.Instant, rtt: Int) -> Bool {
+        if recoveringSince == nil, hasDelivered, sentSinceDelivery >= stallPackets, let pendingSince,
+           pendingSince.duration(to: now) >= stallLimit(rtt: rtt)
+        {
+            trigger(.stall, now: now)
+        }
+        guard let since = recoveringSince else {
+            return false
+        }
+        if evidence > 0, since.duration(to: now) >= settleTime {
+            complete()
+            return false
+        }
+        if probes.count >= budget {
+            let expiry = probeExpiry(rtt: rtt)
+            probes = probes.filter { $0.value.duration(to: now) < expiry }
+        }
+        guard probes.count >= budget else {
+            return false
+        }
+        count("deferredSelections")
+        return true
+    }
+
+    private mutating func complete() {
+        recoveringSince = nil
+        probes.removeAll()
+        count("completions")
+    }
+}
+
 class RemoteConnection: @unchecked Sendable {
+    var rejoin: SrtlaRejoinGate?
     var refreshRegistration = false
     var adaptiveRegistration = false
     var rapidRegistration = false
@@ -568,8 +716,22 @@ class RemoteConnection: @unchecked Sendable {
         }
         health?.recordLoss()
         adaptiveHealth?.recordLoss()
+        rejoin?.recordLoss(sn: sn)
         windowSize = max(windowSize - windowDecrement, windowMinimum * windowMultiply)
         return true
+    }
+
+    func rejoinDeferred(now: ContinuousClock.Instant) -> Bool {
+        rejoin?.isDeferred(now: now, rtt: rtt) ?? false
+    }
+
+    func rejoinStats() -> [String: Int] {
+        guard let rejoin else {
+            return [:]
+        }
+        var stats = rejoin.stats
+        stats["active"] = rejoin.isRecovering ? 1 : 0
+        return stats
     }
 
     func isInFlight(sn: UInt32) -> Bool {
@@ -638,6 +800,7 @@ class RemoteConnection: @unchecked Sendable {
             latestReceivedTime = .now
             registrationStatus.confirm()
             packetsInFlight.removeAll()
+            rejoin?.resetFlight()
             totalDataSentByteCount = 0
             windowSize = windowDefault * windowMultiply
             if estimateCapacity {
@@ -693,7 +856,9 @@ class RemoteConnection: @unchecked Sendable {
 
     private func sendPacket(packet: Data) {
         if isSrtDataPacket(packet: packet) {
-            packetsInFlight.insert(getSrtSequenceNumber(packet: packet))
+            let sn = getSrtSequenceNumber(packet: packet)
+            packetsInFlight.insert(sn)
+            rejoin?.recordSend(sn: sn, now: .now)
             var numberOfMpegTsPackets = (packet.count - 16) / MpegTsPacket.size
             if packetPadding, numberOfMpegTsPackets < mpegtsPacketsPerPacket {
                 var paddedPacket = packet
@@ -748,6 +913,9 @@ class RemoteConnection: @unchecked Sendable {
     private func sendSrtlaReg2() {
         if hasFullGroupId {
             registrationStatus.request()
+            if state == .registered {
+                rejoin?.noteRefresh(now: .now)
+            }
         }
         logger.debug("srtla: \(typeString): Sending reg 2 (register connection)")
         var packet = createSrtlaPacket(type: .reg2, length: srtControlTypeSize + groupId.count)
@@ -799,8 +967,12 @@ class RemoteConnection: @unchecked Sendable {
         }
         registrationStatus.confirm()
         health?.confirm(now: .now)
+        var delivered: [UInt32] = []
         for offset in stride(from: 4, to: packet.count, by: 4) {
             let sn = packet.getUInt32Be(offset: offset)
+            if rejoin != nil, packetsInFlight.contains(sn) {
+                delivered.append(sn)
+            }
             if (estimateCapacity || adaptiveHealth != nil), packetsInFlight.contains(sn) {
                 if estimateCapacity {
                     capacity.recordDelivery(now: .now)
@@ -809,6 +981,7 @@ class RemoteConnection: @unchecked Sendable {
             }
             delegate?.remoteConnectionOnSrtlaAck(sn: sn)
         }
+        rejoin?.recordAck(sns: delivered, now: .now)
     }
 
     private func handleSrtlaReg2(packet: Data) {
@@ -839,6 +1012,7 @@ class RemoteConnection: @unchecked Sendable {
             return
         }
         state = .registered
+        rejoin?.trigger(.reregistration, now: .now)
         health?.confirm(now: .now)
         adaptiveHealth?.confirm(now: .now)
         delegate?.remoteConnectionOnRegistered(connection: self)

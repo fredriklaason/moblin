@@ -91,6 +91,8 @@ func run() throws {
         "sender_retransmits": stats.pktRetransTotal, "naks": stats.pktRecvNakTotal,
         "paced_replay_stats": stream.replayStats(), "keyframe_stats": stream.keyframeStats(),
         "second_chance_sent": stream.secondChanceCount(),
+        "keyframe_retries": stream.keyframeRetryCount(),
+        "rejoin_stats": stream.rejoinStats(),
         "repair_requests": stream.repairRequests(), "repair_suppressed": stream.repairSuppressed(),
         "sender_drops": stats.pktSndDropTotal, "relay_restarts": stream.restartCounts(ports: ports),
         "arrival_bytes_per_second": arrivalBytes,
