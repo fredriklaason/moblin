@@ -582,6 +582,23 @@ sender accepts `--pacing-rate MULTIPLIER`, `--pacing-hold-ms MS` and
 half the SRT latency. Drain can extend the actual packet age to twice
 the budget plus scheduler delay.
 
+### Testing congestion and receiver recovery together
+
+[Round 20](ROUND20.md) compares startup RTT calibration with a fallback to
+standard Fight, and compares continuous burst pacing with pacing that waits
+for sustained acknowledgements. Run `candidates.py rtt --safeguards` or
+`candidates.py pacing --safeguards` with a reference and output folder.
+Add `--combined` to the RTT suite for handshake loss and a receiver restart.
+For pacing, `--adaptive-walk` runs the same walk with fixed bitrate and Fight.
+Use `--shared-seed 2201` to hold radio randomness constant across latencies.
+
+Single runs accept `--abr guarded-fight` and `--conditional-pacing`. The latter
+needs `--keyframe-pacing --pace-bursts` and excludes other pacing overrides.
+After a live build, `python3 check_reconnect.py` tests stopping and restarting
+the Swift supervisor with delayed and duplicate UDP replies. The
+[handshake draft](HANDSHAKE_DRAFT.md) describes the separate sender comparison
+and how to render its receiver footage from saved round 19 trials.
+
 ## Short setup and receiver failure experiments
 
 ```sh
