@@ -594,6 +594,10 @@ class RemoteConnection: @unchecked Sendable {
     var adaptiveRegistration = false
     var rapidRegistration = false
     var estimateCapacity = false
+    var reconnectPolicy: SrtlaLinkReconnectPolicy?
+    private var reconnectSchedule: SrtlaLinkReconnectSchedule?
+    private var socketGeneration = SrtlaSocketGeneration()
+    private var registrationGrant = SrtlaRegistrationGrant()
     private var capacity = SrtlaLinkCapacity()
     private var delivery = SrtlaDeliveryRate()
     private var registrationStatus = SrtlaRegistrationStatus()
@@ -703,16 +707,26 @@ class RemoteConnection: @unchecked Sendable {
         let params = NWParameters(dtls: .none)
         params.prohibitExpensivePaths = false
         params.requiredInterface = interface
-        connection = NWConnection(host: destinationHost, port: destinationPort, using: params)
-        connection!.stateUpdateHandler = handleStateUpdate(to:)
-        connection!.start(queue: srtlaClientQueue)
-        receivePackets()
+        let generation = socketGeneration.advance()
+        let connection = NWConnection(host: destinationHost, port: destinationPort, using: params)
+        self.connection = connection
+        connection.stateUpdateHandler = { [weak self] state in
+            guard let self, self.socketGeneration.isCurrent(generation) else {
+                return
+            }
+            self.handleStateUpdate(to: state)
+        }
+        connection.start(queue: srtlaClientQueue)
+        receivePackets(connection: connection, generation: generation)
         state = .socketConnecting
     }
 
     func stop(reason: String) {
         let sent = sizeFormatter.string(fromByteCount: Int64(totalDataSentByteCount))
         logger.debug("srtla: \(typeString): Stop with reason: \(reason) (\(sent) sent)")
+        _ = socketGeneration.advance()
+        registrationGrant.revoke()
+        reconnectSchedule = nil
         connection?.forceCancel()
         connection = nil
         cancelAllTimers()
@@ -912,7 +926,7 @@ class RemoteConnection: @unchecked Sendable {
         switch state {
         case .ready:
             cancelAllTimers()
-            connectTimer.startSingleShot(timeout: 5) {
+            connectTimer.startSingleShot(timeout: reconnectSchedule?.timeout ?? 5) {
                 self.reconnect(reason: "Connection timeout")
             }
             latestReceivedTime = .now
@@ -949,14 +963,18 @@ class RemoteConnection: @unchecked Sendable {
             delegate?.remoteConnectionOnMoblinkReconnect(connection: self)
         } else {
             stop(reason: reason)
+            reconnectSchedule = reconnectPolicy?.socketRebuilt()
             startInternal()
         }
     }
 
-    private func receivePackets() {
-        connection?.batch {
+    private func receivePackets(connection: NWConnection, generation: UInt64) {
+        connection.batch {
             for index in 0 ..< connectionReceiveBatchSize {
-                connection?.receiveMessage { packet, _, _, error in
+                connection.receiveMessage { [weak self] packet, _, _, error in
+                    guard let self, self.socketGeneration.isCurrent(generation) else {
+                        return
+                    }
                     if let packet, !packet.isEmpty {
                         self.handlePacketFromClient(packet: packet)
                     }
@@ -967,7 +985,7 @@ class RemoteConnection: @unchecked Sendable {
                         logger.info("srtla: \(self.typeString): Receive \(error)")
                         return
                     }
-                    self.receivePackets()
+                    self.receivePackets(connection: connection, generation: generation)
                 }
             }
         }
@@ -1023,18 +1041,25 @@ class RemoteConnection: @unchecked Sendable {
         sendSrtlaReg2()
         state = .waitForRegisterResponse
         if health != nil || adaptiveHealth != nil || adaptiveRegistration {
-            keepaliveTimer.startPeriodic(interval: 0.5) { [weak self] in
-                guard let self, self.state == .waitForRegisterResponse else {
-                    return
-                }
-                self.sendSrtlaReg2()
+            resendSrtlaReg2(interval: 0.5)
+        } else if let probeInterval = reconnectSchedule?.probeInterval {
+            resendSrtlaReg2(interval: probeInterval)
+        }
+    }
+
+    private func resendSrtlaReg2(interval: Double) {
+        keepaliveTimer.startPeriodic(interval: interval) { [weak self] in
+            guard let self, self.state == .waitForRegisterResponse else {
+                return
             }
+            self.sendSrtlaReg2()
         }
     }
 
     private func sendSrtlaReg2() {
         if hasFullGroupId {
             registrationStatus.request()
+            registrationGrant.arm()
             if state == .registered {
                 rejoin?.noteRefresh(now: .now)
             }
@@ -1125,6 +1150,10 @@ class RemoteConnection: @unchecked Sendable {
 
     private func handleSrtlaReg3() {
         logger.debug("srtla: \(typeString): Got reg 3 (connection registered)")
+        guard registrationGrant.consume() else {
+            logger.debug("srtla: \(typeString): Ignoring unsolicited reg 3")
+            return
+        }
         registrationStatus.confirm()
         if state == .registered {
             delegate?.remoteConnectionOnRegistered(connection: self)
@@ -1134,6 +1163,8 @@ class RemoteConnection: @unchecked Sendable {
             return
         }
         state = .registered
+        reconnectPolicy?.registered()
+        reconnectSchedule = nil
         rejoin?.trigger(.reregistration, now: .now)
         health?.confirm(now: .now)
         adaptiveHealth?.confirm(now: .now)
@@ -1210,9 +1241,11 @@ class RemoteConnection: @unchecked Sendable {
         case .reg3:
             handleSrtlaReg3()
         case .regErr:
+            registrationGrant.revoke()
             _ = registrationStatus.reject()
             handleSrtlaRegErr()
         case .regNgp:
+            registrationGrant.revoke()
             if !hasFullGroupId || registrationStatus.reject() {
                 handleSrtlaRegNgp()
             }

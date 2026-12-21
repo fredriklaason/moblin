@@ -552,6 +552,7 @@ class SrtlaClient: NSObject, @unchecked Sendable {
         connection.rapidRegistration = rapidRegistration
         connection.estimateCapacity = estimateLinkCapacity
         connection.rejoin = gradualRejoin ? SrtlaRejoinGate() : nil
+        connection.reconnectPolicy = recoverGroup ? SrtlaLinkReconnectPolicy() : nil
         connection.delegate = self
         connection.start(host: host, port: port)
     }
