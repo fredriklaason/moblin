@@ -136,8 +136,8 @@ The candidate makes retries automatic in the Swift sender, including plain SRT. 
 ```sh
 pair=.build/handshake-pair
 python3 build_handshake.py fix/srt-ignore-late-handshakes fix/srt-handshake-retries --out "$pair"
-python3 candidates.py handshake --field --control-binary "$pair/control" --binary "$pair/candidate" --reference "$long" --out "$out/branch"
-python3 candidates.py handshake --validation --control-binary "$pair/control" --binary "$pair/candidate" --reference "$short" --out "$out/branch-check"
-python3 candidates.py handshake --event clean --control-binary "$pair/control" --binary "$pair/candidate" --reference "$short" --out "$out/branch-clean"
+python3 candidates.py handshake --field --keep-media --control-binary "$pair/control" --binary "$pair/candidate" --reference "$long" --out "$out/branch"
+python3 candidates.py handshake --validation --keep-media --control-binary "$pair/control" --binary "$pair/candidate" --reference "$short" --out "$out/branch-check"
+python3 candidates.py handshake --event clean --keep-media --control-binary "$pair/control" --binary "$pair/candidate" --reference "$short" --out "$out/branch-clean"
 python3 score_candidates.py "$out/branch" "$out/branch-check" "$out/branch-clean" --combined "$out/branch-results.csv"
 ```

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from harness import HERE, MODES, ROUTES
+from media_retention import add_media_options, media_session
 from review import review
 
 
@@ -26,7 +27,13 @@ def main():
     parser.add_argument("--video-kbps", type=int, default=3200)
     parser.add_argument("--latency", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=7)
+    add_media_options(parser)
     args = parser.parse_args()
+    with media_session(args):
+        compare_policies(args)
+
+
+def compare_policies(args):
     args.out.mkdir(exist_ok=True, parents=True)
     route = args.trace or HERE / "routes" / f"{args.only}.csv"
     scenario = "trace" if args.trace else args.only
@@ -54,6 +61,8 @@ def main():
             command.extend(["--reference", args.out / "fixed/reference.mkv"])
         elif args.video:
             command.extend(["--video", args.video])
+        if args.keep_media:
+            command.append("--keep-media")
         subprocess.run(command, check=True)
         report = json.loads((folder / "report.json").read_text())
         source = source or report["source_sha256"]

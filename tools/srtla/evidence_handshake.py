@@ -483,6 +483,14 @@ def main():
         raise SystemExit(f"{results}: expected 36 trials, found {len(rows)}")
     args.out.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="frames-", dir=args.out.resolve()))
+    try:
+        return render(args, results, rows, scratch)
+    finally:
+        if not args.keep:
+            shutil.rmtree(scratch)
+
+
+def render(args, results, rows, scratch):
     manifest = dict(runs=str(args.runs), receiver=args.receiver, results_csv=sha256(results), scenes=[],
                     control=CONTROL_REV, candidate=CANDIDATE_REV)
 
@@ -569,8 +577,6 @@ def main():
                     streams=probe["streams"], audio_checks=checks, summary_stats=stats,
                     still=str(still), summary_png=str(summary), segments=[[str(p), d] for p, d in segments])
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
-    if not args.keep:
-        shutil.rmtree(scratch)
     print(json.dumps(dict(output=str(final), duration_s=manifest["duration_s"], audio_checks=checks), indent=2))
     return 0
 

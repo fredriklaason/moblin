@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from harness import ABR_MODES, HERE, MODES
+from media_retention import add_media_options, media_session
 
 
 def results(folder):
@@ -52,6 +53,7 @@ def main():
     parser.add_argument("--seeds", nargs="+", type=int, default=[19, 73])
     parser.add_argument("--receiver", default="belabox-patched")
     parser.add_argument("--policies", nargs="+", default=["repair/adaptive", "guarded/survival"])
+    add_media_options(parser)
     args = parser.parse_args()
     if len(set(args.seeds)) != len(args.seeds):
         parser.error("Use distinct seeds")
@@ -65,7 +67,7 @@ def main():
         parser.error("Choose a new output directory to keep the previous experiment intact")
     args.out.mkdir(parents=True)
     reference = None
-    with (args.out / "comparison.csv").open("w", newline="") as output:
+    with media_session(args), (args.out / "comparison.csv").open("w", newline="") as output:
         writer = None
         for index, seed in enumerate(args.seeds):
             folders = []
@@ -84,6 +86,8 @@ def main():
                     reference = folder / "reference.mkv"
                 else:
                     command.extend(["--reference", reference])
+                if args.keep_media:
+                    command.append("--keep-media")
                 subprocess.run(command, check=True)
                 folders.append(folder)
             rows = list(compare_seed(folders))

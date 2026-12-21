@@ -23,6 +23,7 @@ from pathlib import Path
 from field import credits
 from hotspot import replay as replay_hotspot
 from live_health import monitor
+from media_retention import add_media_options, media_session, record_media
 from packets import PacketTrace, missing_evidence
 from radio import Direction, Tether, TetherDirection, read_trace, roam
 from quality import compare, availability, measure_tone
@@ -658,6 +659,7 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--list", action="store_true")
+    add_media_options(parser)
     args = parser.parse_args()
     if args.media_recovery and not args.recovery_keyframes:
         parser.error("--media-recovery requires --recovery-keyframes")
@@ -797,6 +799,11 @@ def main():
             parser.error("--rebind needs at least one event before --seconds")
         if problems := unavailable(events):
             parser.error("Cannot bind --rebind address " + "; ".join(problems))
+    with media_session(args):
+        return run_scenarios(args, parser, paced, scenarios, profiles)
+
+
+def run_scenarios(args, parser, paced, scenarios, profiles):
     (HERE / ".build").mkdir(exist_ok=True)
     with (HERE / ".build" / "harness.lock").open("a") as lock:
         if not args.reuse_build:
@@ -889,7 +896,9 @@ def main():
                 if args.swift_reconnect:
                     binary = args.reuse_build or HERE / ".build/release/Harness"
                     args.supervisor = stack.enter_context(supervisor(binary, args.out / "supervisor.log"))
-                return recover(args, profiles[scenario], report, lines, transport)
+                status = recover(args, profiles[scenario], report, lines, transport)
+            record_media(args, report)
+            return status
         try:
             result = run(args, scenario, profiles.get(scenario, {}), counts)
             drops = sum(link["lost"] + link["blackout"] + link["overflow"] + link["mtu"] for link in result["links"])
@@ -944,6 +953,7 @@ def main():
                          f"for video and {player['audio']['max_missing_ms']} ms for audio")
         (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         (args.out / "summary.md").write_text("\n".join(lines) + "\n")
+    record_media(args, report)
     print(args.out)
     return int(any("error" in r or (args.check and not r["passed"]) for r in results))
 

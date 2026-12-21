@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from field_cases import GROUP_PROFILES, RTT_PROFILES, SETUP_LOSSES, combined_cases, field_cases, rate_cases, safeguard_cases, write_profiles
+from media_retention import add_media_options, media_session
 
 HERE = Path(__file__).resolve().parent
 FLIGHTS = ("induction", "induction-reply", "conclusion", "conclusion-reply")
@@ -151,13 +152,15 @@ def duration(suite):
     return {"handshake": 14, "group": 17, "pacing": 24, "rtt": 14}[suite]
 
 
-def run(root, suite, case, reference, binary, encoder, encoder_binary, swift_reconnect):
+def run(root, suite, case, reference, binary, encoder, encoder_binary, swift_reconnect, keep_media):
     folder = root / "-".join(map(str, case))
     folder.mkdir()
     cmd = arguments(suite, case, root, reference, binary) + ["--out", str(folder)]
     cmd += ["--video-encoder", encoder, "--encoder-binary", str(encoder_binary)]
     if swift_reconnect and "--smart-reconnect" in cmd:
         cmd.append("--swift-reconnect")
+    if keep_media:
+        cmd.append("--keep-media")
     (folder / "command.json").write_text(json.dumps(cmd))
     with (folder / "run.log").open("w") as log:
         proc = subprocess.run(cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
@@ -187,6 +190,7 @@ def main():
     parser.add_argument("--video-encoder", choices=("x264", "videotoolbox"), default="x264")
     parser.add_argument("--encoder-binary", type=Path, default=HERE / ".build/encode")
     parser.add_argument("--jobs", type=int, default=1)
+    add_media_options(parser)
     args = parser.parse_args()
     if args.combined:
         if args.suite != "rtt":
@@ -252,12 +256,12 @@ def main():
                     field=args.field, validation=args.validation, interaction=args.interaction,
                     binaries=digests, cases=cases, swift_reconnect=args.swift_reconnect, video_encoder=args.video_encoder)
     (root / "plan.json").write_text(json.dumps(manifest, indent=2))
-    with ThreadPoolExecutor(args.jobs) as pool:
+    with media_session(args), ThreadPoolExecutor(args.jobs) as pool:
         jobs = []
         for i, case in enumerate(cases):
             sender = control if case[-1] == "control" else binary
             jobs.append(pool.submit(run, root, args.suite, case, reference, sender,
-                                    args.video_encoder, encoder_binary, args.swift_reconnect))
+                                    args.video_encoder, encoder_binary, args.swift_reconnect, args.keep_media))
             if i < args.jobs - 1:
                 time.sleep(0.6)
         for job in jobs:
