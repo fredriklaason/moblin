@@ -63,6 +63,8 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     private var blend: BlendController?
     private var hybrid: HybridController?
     private var rebound: ReboundController?
+    private var fightGuard = FightGuard()
+    private var uncalibrated: AdaptiveBitrateSrtFight?
     private var ticks = 0
     private var accelerations = 0
     private var overshoots = 0
@@ -98,8 +100,11 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             } else {
                 hybrid = HybridController(target: target, latencyMs: self.latency)
             }
-        } else if ["fight", "calibrated", "seeded"].contains(mode) {
+        } else if ["fight", "calibrated", "guarded-fight", "seeded"].contains(mode) {
             algorithm = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
+            if mode == "guarded-fight" {
+                uncalibrated = AdaptiveBitrateSrtFight(targetBitrate: target, delegate: self)
+            }
         } else if mode == "rebound" {
             rebound = ReboundController(target: target, latencyMs: self.latency)
         } else if mode == "surge" {
@@ -119,7 +124,7 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     func adaptiveBitrateSetVideoStreamBitrate(bitrate: UInt32) {
-        guard adaptive == nil else { return }
+        guard adaptive == nil, uncalibrated == nil else { return }
         requestWord.mutate { $0 = VideoTier.full.request(bitrate: min(bitrate, target)) }
     }
 
@@ -167,12 +172,12 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
     }
 
     private func startController(client: SrtlaClient, stream: Stream) {
-        let interval = ["fight", "calibrated", "seeded", "rebound", "surge", "accelerated", "catchup"]
+        let interval = ["fight", "calibrated", "guarded-fight", "seeded", "rebound", "surge", "accelerated", "catchup"]
             .contains(mode) ? 0.2 : 0.02
         timer.startPeriodic(interval: interval) {
             self.ticks += 1
             self.updateController(client: client, stream: stream, stats: stream.stats(), interval: interval,
-                                  pendingMs: self.rebound == nil ? 0 : stream.pendingMs())
+                                  pendingMs: self.rebound == nil && self.uncalibrated == nil ? 0 : stream.pendingMs())
         }
     }
 
@@ -225,26 +230,41 @@ final class Live: AdaptiveBitrateDelegate, @unchecked Sendable {
             return
         }
         let rtt: Double = switch mode {
-        case "calibrated", "seeded":
+        case "calibrated", "guarded-fight", "seeded":
             HandshakeRtt.sample(reported: stats.msRtt, handshakeMs: handshakeMs, tick: ticks,
                                 retries: handshakeRetries, inductionMs: inductionMs, firstOnly: mode == "seeded")
         default:
             stats.msRtt
         }
-        if ticks == 1, ["fight", "calibrated", "seeded"].contains(mode) {
+        if ticks == 1, ["fight", "calibrated", "guarded-fight", "seeded"].contains(mode) {
             logger.info("Fight startup: handshake=\(handshakeMs) retries=\(handshakeRetries) "
                 + "reported=\(stats.msRtt) applied=\(rtt)")
         }
-        algorithm?.update(stats: StreamStats(
-            rttMs: rtt, packetsInFlight: Double(stats.pktFlightSize),
-            transportBitrate: transport, latency: latency,
-            mbpsSendRate: stats.mbpsSendRate, relaxed: false
-        ))
+        func sample(_ value: Double) -> StreamStats {
+            StreamStats(rttMs: value, packetsInFlight: Double(stats.pktFlightSize),
+                        transportBitrate: transport, latency: latency, mbpsSendRate: stats.mbpsSendRate, relaxed: false)
+        }
+        algorithm?.update(stats: sample(rtt))
+        if let uncalibrated, let algorithm {
+            uncalibrated.update(stats: sample(stats.msRtt))
+            let wasActive = fightGuard.active
+            fightGuard.update(tick: ticks, calibratedMs: rtt, stats: stats, pendingMs: pendingMs)
+            if wasActive != fightGuard.active || fightGuard.revokedAt == ticks {
+                logger.info("Fight guard revoked tick=\(fightGuard.revokedAt)")
+            }
+            let selected = fightGuard.active ? algorithm : uncalibrated
+            let bitrate = min(target, selected.getCurrentBitrate())
+            requestWord.mutate { $0 = VideoTier.full.request(bitrate: bitrate) }
+        }
     }
 
     func controllerStats() -> [String: Int] {
         queue.sync {
             var result = emergency?.stats ?? [:]
+            if uncalibrated != nil {
+                result["guardRevokedTick"] = fightGuard.revokedAt
+                result["guardApplied"] = fightGuard.active || fightGuard.revokedAt > 0 ? 1 : 0
+            }
             result["deliveryCuts"] = rebound?.deliveryCuts ?? 0
             result["restoreSteps"] = rebound?.restoreSteps ?? 0
             result["probeSteps"] = rebound?.probeSteps ?? 0

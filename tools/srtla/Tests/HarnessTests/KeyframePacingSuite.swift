@@ -34,9 +34,10 @@ struct PacingRig {
     let recorder = PacingRecorder()
     let start = ContinuousClock.now + .seconds(1)
 
-    init(pacing: Bool, adaptive: Bool = false, deadlineDrain: Bool = false) {
+    init(pacing: Bool, adaptive: Bool = false, deadlineDrain: Bool = false, conditional: Bool = false) {
         sender = SrtSender(streamId: nil, latency: 1000, experimental: false, keyframePacing: pacing,
-                           paceBursts: adaptive, adaptivePacing: adaptive, pacingDeadlineDrain: deadlineDrain)
+                           paceBursts: adaptive, adaptivePacing: adaptive, pacingDeadlineDrain: deadlineDrain,
+                           conditionalPacing: conditional)
         sender.delegate = recorder
         input(controlPacket([0x8000_0000, 0, 0, 0, 5, 0, 0, 1500, 8192, 0xFFFF_FFFF, 0x1234, 0x5678, 0, 0, 0, 0]))
     }
@@ -62,6 +63,16 @@ struct PacingRig {
         }
     }
 
+    func steady(fromMs: Int = 0, throughMs: Int) {
+        for ms in stride(from: fromMs, through: throughMs, by: 10) {
+            enqueue(count: 4, atMs: ms)
+            tick(fromMs: ms, throughMs: ms + 8)
+            if let last = sequenceNumbers.last {
+                input(controlPacket([0x8002_0000, 0, 0, 0, last &+ 1]))
+            }
+        }
+    }
+
     var sequenceNumbers: [UInt32] {
         recorder.data.map { $0.getUInt32Be(offset: 0) }
     }
@@ -76,6 +87,97 @@ private func blockedPacer(keyframe: Bool = true, deadlineDrain: Bool = false) ->
     pacer.enqueued(bytes: 100 * packetBytes, keyframe: keyframe, now: .now)
     pacer.retransmitted(bytes: Int(SrtKeyframePacer.burstBytes))
     return pacer
+}
+
+struct GateFixture {
+    var pacer = SrtKeyframePacer(latencyMs: 1000, conditional: true)
+    let start = ContinuousClock.now
+    var windows = 0
+
+    init() {
+        pacer.evaluateGate(now: start, inFlightAgeUs: 20000, rttUs: 20000)
+    }
+
+    init(openThenFeed ackShare: Double, windows: Int) {
+        self.init()
+        feed(ackShare: 1, windows: SrtPacingGate.openWindows)
+        feed(ackShare: ackShare, windows: windows)
+    }
+
+    var now: ContinuousClock.Instant {
+        start + .milliseconds(250 * windows)
+    }
+
+    mutating func feed(ackShare: Double, windows count: Int, retryShare: Double = 0) {
+        let bytes = 10 * packetBytes
+        for _ in 0 ..< count {
+            windows += 1
+            pacer.enqueued(bytes: bytes, keyframe: false, now: now)
+            pacer.dequeued(bytes: bytes, keyframe: false)
+            pacer.acknowledged(bytes: Int(ackShare * Double(bytes)))
+            pacer.retransmitted(bytes: Int(retryShare * Double(bytes)))
+            pacer.evaluateGate(now: now, inFlightAgeUs: 20000, rttUs: 20000)
+        }
+    }
+
+    mutating func block() {
+        pacer.enqueued(bytes: 100 * packetBytes, keyframe: true, now: now)
+        pacer.retransmitted(bytes: Int(SrtKeyframePacer.burstBytes))
+    }
+}
+
+struct GateOpeningCase: CustomTestStringConvertible {
+    let name: String
+    let ackShare: Double
+    let windows: Int
+    var retryShare = 0.0
+    let open: Bool
+
+    var testDescription: String {
+        name
+    }
+}
+
+struct GateShortageCase: CustomTestStringConvertible {
+    let name: String
+    let ackShare: Double
+    let windows: Int
+    let open: Bool
+
+    var testDescription: String {
+        name
+    }
+}
+
+struct GateStallCase: CustomTestStringConvertible {
+    let name: String
+    let silenceMs: Int
+    let inFlightAgeUs: Int64
+    let open: Bool
+    let stallClosings: Int
+    let lateClosings: Int
+
+    var testDescription: String {
+        name
+    }
+}
+
+struct GateHoldBudgetCase: CustomTestStringConvertible {
+    let inFlightAgeUs: Int64
+    let budgetUs: Int64
+
+    var testDescription: String {
+        "\(inFlightAgeUs / 1000) ms in flight"
+    }
+}
+
+struct GateFlapCase: CustomTestStringConvertible {
+    let healthyWindows: Int
+    let open: Bool
+
+    var testDescription: String {
+        "\(healthyWindows) healthy windows after a flap"
+    }
 }
 
 struct KeyframeReleaseCase: CustomTestStringConvertible {
@@ -308,6 +410,112 @@ struct KeyframePacingSuite {
         let sequenceNumbers = rig.sequenceNumbers
         #expect(sequenceNumbers.count == 165)
         #expect(zip(sequenceNumbers, sequenceNumbers.dropFirst()).allSatisfy { $0 < $1 })
+    }
+
+    @Test(arguments: [
+        GateOpeningCase(name: "sustained acks open after four windows", ackShare: 1, windows: 4, open: true),
+        GateOpeningCase(name: "three windows are not enough", ackShare: 1, windows: 3, open: false),
+        GateOpeningCase(name: "marginal acks keep gate closed", ackShare: 0.8, windows: 8, open: false),
+        GateOpeningCase(name: "capacity shortage keeps gate closed", ackShare: 0.5, windows: 8, open: false),
+        GateOpeningCase(name: "heavy retransmission keeps gate closed", ackShare: 1, windows: 8,
+                        retryShare: 0.2, open: false),
+    ])
+    func gateOpensOnSustainableAcks(testCase: GateOpeningCase) {
+        var fixture = GateFixture()
+        fixture.feed(ackShare: testCase.ackShare, windows: testCase.windows, retryShare: testCase.retryShare)
+        #expect(fixture.pacer.isGateOpen == testCase.open)
+    }
+
+    @Test(arguments: [
+        GateShortageCase(name: "one short window keeps pacing", ackShare: 0.3, windows: 1, open: true),
+        GateShortageCase(name: "two short windows back off", ackShare: 0.3, windows: 2, open: false),
+        GateShortageCase(name: "blackout backs off", ackShare: 0, windows: 2, open: false),
+        GateShortageCase(name: "healthy link stays open", ackShare: 1, windows: 8, open: true),
+    ])
+    func shortageClosesGate(testCase: GateShortageCase) {
+        let fixture = GateFixture(openThenFeed: testCase.ackShare, windows: testCase.windows)
+        #expect(fixture.pacer.isGateOpen == testCase.open)
+        #expect(fixture.pacer.stats.gateClosings == (testCase.open ? 0 : 1))
+    }
+
+    @Test(arguments: [
+        GateStallCase(name: "brief ack gap keeps pacing", silenceMs: 200, inFlightAgeUs: 200_000, open: true,
+                      stallClosings: 0, lateClosings: 0),
+        GateStallCase(name: "ack stall backs off", silenceMs: 350, inFlightAgeUs: 350_000, open: false,
+                      stallClosings: 1, lateClosings: 0),
+        GateStallCase(name: "late in-flight head backs off", silenceMs: 10, inFlightAgeUs: 600_000, open: false,
+                      stallClosings: 0, lateClosings: 1),
+    ])
+    func stalledAcksCloseGate(testCase: GateStallCase) {
+        var fixture = GateFixture(openThenFeed: 1, windows: 0)
+        fixture.pacer.evaluateGate(now: fixture.now + .milliseconds(testCase.silenceMs),
+                                   inFlightAgeUs: testCase.inFlightAgeUs, rttUs: 20000)
+        #expect(fixture.pacer.isGateOpen == testCase.open)
+        #expect(fixture.pacer.stats.stallClosings == testCase.stallClosings)
+        #expect(fixture.pacer.stats.lateClosings == testCase.lateClosings)
+    }
+
+    @Test(arguments: [
+        GateHoldBudgetCase(inFlightAgeUs: 20000, budgetUs: 400_000),
+        GateHoldBudgetCase(inFlightAgeUs: 400_000, budgetUs: 280_000),
+        GateHoldBudgetCase(inFlightAgeUs: 600_000, budgetUs: 180_000),
+        GateHoldBudgetCase(inFlightAgeUs: 980_000, budgetUs: 0),
+    ])
+    func holdBudgetShrinksWithInFlightAge(testCase: GateHoldBudgetCase) {
+        var pacer = SrtKeyframePacer(latencyMs: 1000, holdBudgetMs: 400, conditional: true)
+        pacer.evaluateGate(now: .now, inFlightAgeUs: testCase.inFlightAgeUs, rttUs: 20000)
+        #expect(pacer.currentHoldBudgetUs == testCase.budgetUs)
+    }
+
+    @Test(arguments: [
+        GateFlapCase(healthyWindows: 6, open: false),
+        GateFlapCase(healthyWindows: 10, open: true),
+    ])
+    func flappingDelaysReopening(testCase: GateFlapCase) {
+        var fixture = GateFixture(openThenFeed: 0, windows: 2)
+        fixture.feed(ackShare: 1, windows: testCase.healthyWindows)
+        #expect(fixture.pacer.isGateOpen == testCase.open)
+    }
+
+    @Test
+    func closedGateReleasesBurstUnpaced() {
+        var fixture = GateFixture()
+        fixture.block()
+        let released = fixture.pacer.mayRelease(bytes: packetBytes, ageUs: 0, sequenceNumber: 1, queued: 100)
+        #expect(released)
+        #expect(fixture.pacer.stats.gatedBursts == 1)
+        #expect(fixture.pacer.stats.bypassReleases == 1)
+    }
+
+    @Test
+    func openGateHoldsBurst() {
+        var fixture = GateFixture(openThenFeed: 1, windows: 0)
+        fixture.block()
+        let released = fixture.pacer.mayRelease(bytes: packetBytes, ageUs: 0, sequenceNumber: 1, queued: 100)
+        #expect(!released)
+        #expect(fixture.pacer.stats.gatedBursts == 0)
+    }
+
+    @Test
+    func conditionalSenderWithoutAcksFlushesBurst() {
+        let rig = PacingRig(pacing: false, conditional: true)
+        rig.enqueue(count: 140, keyframe: true)
+        rig.tick(throughMs: 60)
+        #expect(rig.recorder.data.count == 140)
+        #expect(rig.sender.pacingStats["heldTicks"] == 0)
+        #expect(rig.sender.pacingStats["gatedBursts"] == 1)
+    }
+
+    @Test
+    func conditionalSenderPacesBurstAfterSustainedAcks() {
+        let rig = PacingRig(pacing: false, conditional: true)
+        rig.steady(throughMs: 1250)
+        let before = rig.recorder.data.count
+        rig.enqueue(count: 140, keyframe: true, atMs: 1300)
+        rig.tick(fromMs: 1300, throughMs: 1360)
+        #expect(rig.sender.pacingStats["gateOpenings"] == 1)
+        #expect(rig.sender.pacingStats["heldTicks", default: 0] > 0)
+        #expect(rig.recorder.data.count - before < 140)
     }
 
     @Test

@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from candidates import FLIGHTS, interaction, plan, validation
-from field_cases import GROUP_PROFILES, RTT_PROFILES, SETUP_LOSSES, combined_cases, field_cases, rate_cases
+from field_cases import GROUP_PROFILES, RTT_PROFILES, SETUP_LOSSES, combined_cases, field_cases, rate_cases, safeguard_cases
 
 
 def records(folder, attempts, filename):
@@ -16,6 +16,23 @@ def records(folder, attempts, filename):
         if path.exists():
             with path.open() as stream:
                 yield from csv.DictReader(stream)
+
+
+def guard_history(folder, attempts):
+    applied = 0
+    ticks = []
+    for attempt in attempts:
+        stats = attempt.get("controller_stats", {})
+        if "guardApplied" in stats:
+            applied += stats["guardApplied"]
+            ticks.append(stats["guardRevokedTick"])
+        elif attempt["status"] == "disconnected":
+            log = folder / attempt["folder"] / "stream.log"
+            events = [int(line.split("=")[-1]) for line in log.read_text(errors="replace").splitlines()
+                      if line.startswith("Fight guard revoked tick=")]
+            applied += bool(events)
+            ticks.extend(events)
+    return applied, max(ticks, default=0)
 
 
 def score(root, suite, case):
@@ -30,13 +47,17 @@ def score(root, suite, case):
     if not attempts or any("analysis_error" in a or a["status"] == "error" for a in attempts):
         raise ValueError(f"{folder}: transport or analysis error")
     combined = event.endswith("-restart")
-    paced = arm in ("paced", "drain", "longer", "slower", "extended") or arm.endswith("-paced")
+    conditional = arm == "conditional" or arm.endswith("-conditional")
+    if data.get("conditional_pacing", False) != conditional:
+        raise ValueError(f"{folder}: wrong conditional pacing policy")
+    paced = conditional or arm in ("paced", "drain", "longer", "slower", "extended") or arm.endswith("-paced")
     if data.get("pacing_rate") != (1.2 if arm in ("slower", "extended") else None):
         raise ValueError(f"{folder}: wrong pacing multiplier")
     if data.get("pacing_hold_ms") != {"drain": 100, "longer": 300, "extended": 500}.get(arm) or (
             data.get("deadline_drain", False) != (arm == "drain")):
         raise ValueError(f"{folder}: wrong pacing policy")
-    expected = dict(abr=arm.removesuffix("-paced") if suite == "rtt" else "fixed",
+    controller = arm.removesuffix("-paced").removesuffix("-conditional")
+    expected = dict(abr=controller if suite == "rtt" or controller == "fight" else "fixed",
                     mode="classic" if suite == "handshake" else "retry",
                     adaptive_registration=suite != "handshake",
                     retry_handshake=combined or arm == "retry" or event == "slowstart" or event.endswith("-retry") or
@@ -82,14 +103,24 @@ def score(root, suite, case):
               if p["cutoff_kbps"] == 800 and p["return_kbps"] == 2000]
     retries = [a["sender_retransmits"] for a in attempts if "sender_retransmits" in a]
     returns = data.get("receiver_returns", [])
+    applied, revoked = guard_history(folder, attempts) if arm.startswith("guarded-fight") else (0, 0)
+    if any(a["status"] == "drained" and (
+            conditional and "gateOpenings" not in a.get("pacing_stats", {}) or
+            arm.startswith("guarded-fight") and "guardApplied" not in a.get("controller_stats", {}))
+            for a in attempts):
+        raise ValueError(f"{folder}: missing safeguard telemetry")
     probes = [a["path_probe"] for a in attempts if "path_probe" in a]
     return dict(suite=suite, event=event, receiver=receiver, seed=seed, latency=latency, rate=rate, arm=arm,
                 source=data["source_sha256"], encoder=encoder, swift=data.get("swift_reconnect", False),
+                guard_applied=applied, revoked_tick=revoked,
                 receiver_changes=len(data.get("expiry_events", [])),
                 verified_returns=sum(e["av_s"] is not None for e in returns) if returns else None,
                 slowest_return=max((e["delay_s"] for e in returns if e["delay_s"] is not None), default=None),
                 probes=sum(p["probes"] for p in probes),
                 encoded_ts_kbps=round(0.24 * sum(int(r["ts_bytes"]) for r in rates) / len(rates)) if rates else None,
+                openings=sum(a.get("pacing_stats", {}).get("gateOpenings", 0) for a in attempts),
+                closings=sum(a.get("pacing_stats", {}).get("gateClosings", 0) for a in attempts),
+                gated=sum(a.get("pacing_stats", {}).get("gatedBursts", 0) for a in attempts),
                 drain_releases=sum(a.get("pacing_stats", {}).get("drainReleases", 0) for a in attempts),
                 recovered=data["recovered"], attempts=len(attempts),
                 handshakes=len(sent), first=first, verified=data["verified_s"], gap=data["longest_unverified_s"],
@@ -116,6 +147,9 @@ def collect(root):
         expected = combined_cases()
     if batch.get("field"):
         expected = field_cases(batch["suite"])
+    if batch.get("safeguards"):
+        expected = safeguard_cases(batch["suite"], batch.get("combined", False), batch.get("shared_seed"),
+                                   batch.get("adaptive_walk", False))
     if batch.get("event"):
         expected = [case for case in expected if case[0] == batch["event"]]
     if not batch["cases"] or Counter(map(tuple, batch["cases"])) != Counter(expected):

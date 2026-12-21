@@ -11,6 +11,12 @@ func runReconnect(port: UInt16) {
     while let command = readLine() {
         queue.sync {
             switch command {
+            case "stop":
+                reconnector.stop()
+                FileHandle.standardOutput.write(Data("stopped\n".utf8))
+            case "start":
+                reconnector.start()
+                FileHandle.standardOutput.write(Data("started\n".utf8))
             case "connected":
                 reconnector.connected()
             case "disconnected":

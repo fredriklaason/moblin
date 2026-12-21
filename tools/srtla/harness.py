@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 SCENARIOS = ("clean", "loss", "handoff", "chaos")
 ROUTES = ("walk", "commute", "crowd")
-ABR_MODES = ("fight", "calibrated", "seeded", "rebound", "surge", "accelerated", "catchup", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
+ABR_MODES = ("guarded-fight", "fight", "calibrated", "seeded", "rebound", "surge", "accelerated", "catchup", "belabox", "fixed", "adaptive", "early", "recovery", "roam", "hybrid", "blend", "ladder", "survival")
 MODES = ("classic", "experimental", "failover", "retry", "repair", "guarded")
 
 
@@ -433,6 +433,7 @@ def transport(args, scenario, profiles, counts, folder):
         env["HARNESS_PRIORITY_RETRIES"] = str(int(args.priority_retries))
         env["HARNESS_DELIVERY_AWARE"] = str(int(args.delivery_aware))
         env["HARNESS_DELIVERY_LOG"] = str(int(args.delivery_log))
+        env["HARNESS_CONDITIONAL_PACING"] = str(int(args.conditional_pacing))
         env["HARNESS_KEYFRAME_PACING"] = str(int(args.keyframe_pacing))
         env["HARNESS_PACE_BURSTS"] = str(int(args.pace_bursts))
         env["HARNESS_HYBRID_PACING"] = str(int(args.hybrid_pacing))
@@ -591,6 +592,7 @@ def main():
     parser.add_argument("--delivery-log", action="store_true", help="Log delivery feedback without enabling adaptive cuts")
     parser.add_argument("--keyframe-pacing", action="store_true", help="Spread keyframe bursts across sender ticks")
     parser.add_argument("--pace-bursts", action="store_true", help="Extend keyframe pacing to queues of 64 kB or more")
+    parser.add_argument("--conditional-pacing", action="store_true", help="Pace bursts only after sustained delivery")
     parser.add_argument("--hybrid-pacing", action="store_true", help="Enable adaptive pacing only during congestion")
     parser.add_argument("--pacing-rate", type=float)
     parser.add_argument("--pacing-hold-ms", type=int)
@@ -659,6 +661,9 @@ def main():
     args = parser.parse_args()
     if args.media_recovery and not args.recovery_keyframes:
         parser.error("--media-recovery requires --recovery-keyframes")
+    if args.conditional_pacing and (not args.pace_bursts or args.adaptive_pacing or args.smooth_deadlines or
+                                    args.pacing_rate or args.pacing_hold_ms or args.deadline_drain):
+        parser.error("--conditional-pacing requires --pace-bursts without pacing overrides")
     if args.hybrid_pacing and not args.adaptive_pacing:
         parser.error("--hybrid-pacing requires --adaptive-pacing")
     if args.pacing_hold_ms is not None and not 1 <= args.pacing_hold_ms <= args.latency / 2:
@@ -830,6 +835,7 @@ def main():
                   video_encoder=args.video_encoder, hybrid_pacing=args.hybrid_pacing, smooth_deadlines=args.smooth_deadlines,
                   capacity_probe=args.capacity_probe, fast_release=args.fast_release, restore_peak=args.restore_peak, adaptive_pacing=args.adaptive_pacing,
                   delivery_aware=args.delivery_aware, delivery_log=args.delivery_log,
+                  conditional_pacing=args.conditional_pacing,
                   keyframe_pacing=args.keyframe_pacing, pace_bursts=args.pace_bursts, emergency_cut=args.emergency_cut,
                   encoder_limit=args.encoder_limit, live_health=args.live_health, gradual_rejoin=args.gradual_rejoin, priority_retries=args.priority_retries,
                   hotspot_probes=args.hotspot_probes, second_chance=args.second_chance, adaptive_health=args.adaptive_health,

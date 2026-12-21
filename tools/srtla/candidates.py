@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from field_cases import GROUP_PROFILES, RTT_PROFILES, SETUP_LOSSES, combined_cases, field_cases, rate_cases, write_profiles
+from field_cases import GROUP_PROFILES, RTT_PROFILES, SETUP_LOSSES, combined_cases, field_cases, rate_cases, safeguard_cases, write_profiles
 
 HERE = Path(__file__).resolve().parent
 FLIGHTS = ("induction", "induction-reply", "conclusion", "conclusion-reply")
@@ -108,7 +108,9 @@ def arguments(suite, case, root, reference, binary):
     if suite == "pacing":
         trace = {"shallow": HERE / "routes/steady-hotspot.csv", "deep": root / "deep.csv",
                  "walk": HERE / "routes/walk-carriers.csv"}[event]
-        if arm in ("paced", "drain", "longer", "slower", "extended"):
+        if arm.startswith("fight"):
+            abr = "fight"
+        if arm in ("paced", "drain", "longer", "slower", "extended", "fight-paced"):
             options.extend(["--keyframe-pacing", "--pace-bursts"])
         if arm in ("extended", "slower"):
             options.extend(["--pacing-rate", 1.2])
@@ -119,7 +121,7 @@ def arguments(suite, case, root, reference, binary):
         if arm == "longer":
             options.extend(["--pacing-hold-ms", 300])
     if suite == "rtt":
-        abr = arm.removesuffix("-paced")
+        abr = arm.removesuffix("-paced").removesuffix("-conditional")
         if event.endswith("-restart"):
             trace = root / (event.removesuffix("-restart") + ".csv")
             options.extend(["--retry-handshake", "--drop-setup", "conclusion-reply",
@@ -136,6 +138,8 @@ def arguments(suite, case, root, reference, binary):
             trace = HERE / f"routes/latency-{event}.csv"
         if event == "slowstart":
             options.extend(["--drop-setup", "induction", "--retry-handshake"])
+    if arm == "conditional" or arm.endswith("-conditional"):
+        options.extend(["--keyframe-pacing", "--pace-bursts", "--conditional-pacing"])
     extended = event in GROUP_PROFILES or event in SETUP_LOSSES or event.endswith("-restart")
     return list(map(str, [sys.executable, HERE / "harness.py", "--reuse-build", binary, "--reconnect",
                           "--trace", trace, "--seconds", 24 if extended else duration(suite), "--seed", seed,
@@ -170,7 +174,10 @@ def main():
     subset.add_argument("--field", action="store_true")
     subset.add_argument("--rate-sweep", action="store_true")
     subset.add_argument("--combined", action="store_true")
+    subset.add_argument("--adaptive-walk", action="store_true", help="Compare fixed and Fight pacing on the walk")
     subset.add_argument("--interaction", action="store_true")
+    parser.add_argument("--safeguards", action="store_true")
+    parser.add_argument("--shared-seed", type=int, help="Reuse a radio seed at every latency with --safeguards")
     parser.add_argument("--event", help="Run every arm of one event in the selected design")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--reference", type=Path, required=True)
@@ -206,6 +213,14 @@ def main():
         cases = list(field_cases(args.suite))
         if not cases:
             parser.error("No field scenarios for this suite")
+    if args.adaptive_walk and (not args.safeguards or args.suite != "pacing"):
+        parser.error("--adaptive-walk requires pacing --safeguards")
+    if args.shared_seed is not None and not args.safeguards:
+        parser.error("--shared-seed requires --safeguards")
+    if args.safeguards:
+        if args.suite not in ("pacing", "rtt") or args.field or args.rate_sweep or args.validation or args.interaction:
+            parser.error("--safeguards requires pacing, rtt or rtt --combined")
+        cases = list(safeguard_cases(args.suite, args.combined, args.shared_seed, args.adaptive_walk))
     if args.event:
         cases = [case for case in cases if case[0] == args.event]
         if not cases:
@@ -230,9 +245,10 @@ def main():
         writer = csv.DictWriter(deep, fieldnames=rows.fieldnames)
         writer.writeheader()
         writer.writerows(dict(row, queue_kb=512) for row in rows)
-    if args.field or args.combined:
+    if args.field or args.combined or args.safeguards:
         write_profiles(root, cases)
-    manifest = dict(suite=args.suite, event=args.event, rate_sweep=args.rate_sweep, combined=args.combined,
+    manifest = dict(suite=args.suite, safeguards=args.safeguards, shared_seed=args.shared_seed,
+                    adaptive_walk=args.adaptive_walk, event=args.event, rate_sweep=args.rate_sweep, combined=args.combined,
                     field=args.field, validation=args.validation, interaction=args.interaction,
                     binaries=digests, cases=cases, swift_reconnect=args.swift_reconnect, video_encoder=args.video_encoder)
     (root / "plan.json").write_text(json.dumps(manifest, indent=2))

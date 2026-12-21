@@ -10,6 +10,27 @@ SETUP_LOSSES = {"triplet": ["induction-reply"] * 3, "lost-final": ["conclusion-r
                 "slow-final": ["conclusion-reply"], "slow-start": ["induction"]}
 
 
+def safeguard_cases(suite, combined=False, seed=None, adaptive_walk=False):
+    if adaptive_walk:
+        events = ("walk",)
+        arms = ("control", "paced", "conditional", "fight", "fight-paced", "fight-conditional")
+    elif combined:
+        events = ("distant-restart", "collapse-restart", "handoff-restart")
+        arms = ("fight", "calibrated-paced", "guarded-fight", "guarded-fight-conditional")
+    elif suite == "rtt":
+        events = RTT_PROFILES
+        arms = ("fight", "calibrated", "guarded-fight")
+    elif suite == "pacing":
+        events = ("shallow", "deep", "walk")
+        arms = ("control", "paced", "conditional")
+    else:
+        raise ValueError("Safeguards require a pacing or RTT suite")
+    for event in events:
+        for latency in (1000, 2000, 3000):
+            for arm in arms:
+                yield event, "belabox-patched", seed if seed is not None else 2100 + latency // 1000, latency, 10000, arm
+
+
 def rate_cases():
     for event in ("shallow", "walk"):
         for latency in (1000, 2000, 3000):

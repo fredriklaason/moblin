@@ -722,6 +722,18 @@ struct SrtKeyframePacingStats: Equatable {
     var smoothReleases = 0
     var drain = false
     var drainReleases = 0
+    var conditional = false
+    var conditionalOpen = false
+    var gateOpenings = 0
+    var gateClosings = 0
+    var stallClosings = 0
+    var lateClosings = 0
+    var gatedBursts = 0
+    var bypassReleases = 0
+    var healthyWindows = 0
+    var shortWindows = 0
+    var offeredKbps = 0
+    var ackedKbps = 0
 
     var dictionary: [String: Int] {
         var dictionary = [
@@ -745,6 +757,20 @@ struct SrtKeyframePacingStats: Equatable {
         }
         if drain {
             dictionary["drainReleases"] = drainReleases
+            dictionary["holdBudgetMs"] = holdBudgetMs
+        }
+        if conditional {
+            dictionary["conditionalOpen"] = conditionalOpen ? 1 : 0
+            dictionary["gateOpenings"] = gateOpenings
+            dictionary["gateClosings"] = gateClosings
+            dictionary["stallClosings"] = stallClosings
+            dictionary["lateClosings"] = lateClosings
+            dictionary["gatedBursts"] = gatedBursts
+            dictionary["bypassReleases"] = bypassReleases
+            dictionary["healthyWindows"] = healthyWindows
+            dictionary["shortWindows"] = shortWindows
+            dictionary["offeredKbps"] = offeredKbps
+            dictionary["ackedKbps"] = ackedKbps
             dictionary["holdBudgetMs"] = holdBudgetMs
         }
         return dictionary
@@ -780,6 +806,159 @@ struct SrtAdaptivePacing {
     }
 }
 
+struct SrtPacingGate {
+    static let windowUs: Int64 = 250_000
+    static let smoothing = 0.5
+    static let sustainableShare = 0.9
+    static let shortageShare = 0.75
+    static let healthyRetryShare = 0.1
+    static let shortageRetryShare = 0.3
+    static let openWindows = 4
+    static let maximumOpenWindows = 16
+    static let closeWindows = 2
+    static let flapWindows = 10
+    static let settledWindows = 40
+    static let minimumStallUs: Int64 = 300_000
+    private(set) var isOpen = false
+    private var windowStart: ContinuousClock.Instant?
+    private var lastEvaluation: ContinuousClock.Instant?
+    private var lastProgress: ContinuousClock.Instant?
+    private var offeredBytes = 0
+    private var ackedBytes = 0
+    private var retriedBytes = 0
+    private var pendingAckedBytes = 0
+    private(set) var offeredBps = 0.0
+    private(set) var ackedBps = 0.0
+    private var healthyStreak = 0
+    private var shortStreak = 0
+    private var openStreak = 0
+    private var flaps = 0
+
+    var requiredOpenWindows: Int {
+        min(Self.maximumOpenWindows, Self.openWindows << min(flaps, 4))
+    }
+
+    static func stallUs(rttUs: UInt32, latencyMs: UInt16) -> Int64 {
+        min(max(minimumStallUs, 3 * Int64(rttUs)), max(minimumStallUs, Int64(latencyMs) * 500))
+    }
+
+    mutating func offered(bytes: Int) {
+        offeredBytes += bytes
+    }
+
+    mutating func acknowledged(bytes: Int) {
+        pendingAckedBytes += bytes
+    }
+
+    mutating func retried(bytes: Int) {
+        retriedBytes += bytes
+    }
+
+    mutating func evaluate(now: ContinuousClock.Instant,
+                           inFlightAgeUs: Int64?,
+                           rttUs: UInt32,
+                           latencyMs: UInt16,
+                           stats: inout SrtKeyframePacingStats)
+    {
+        if let lastEvaluation, now < lastEvaluation {
+            return
+        }
+        lastEvaluation = now
+        if pendingAckedBytes > 0 || inFlightAgeUs == nil {
+            lastProgress = now
+        }
+        ackedBytes += pendingAckedBytes
+        pendingAckedBytes = 0
+        guard let windowStart else {
+            self.windowStart = now
+            lastProgress = now
+            return
+        }
+        if isOpen, let inFlightAgeUs {
+            if inFlightAgeUs > Int64(latencyMs) * 500 {
+                close(stats: &stats)
+                stats.lateClosings += 1
+            } else if let lastProgress,
+                      lastProgress.duration(to: now).microseconds > Self.stallUs(rttUs: rttUs, latencyMs: latencyMs)
+            {
+                close(stats: &stats)
+                stats.stallClosings += 1
+            }
+        }
+        let elapsedUs = windowStart.duration(to: now).microseconds
+        guard elapsedUs >= Self.windowUs else {
+            return
+        }
+        self.windowStart = now
+        closeWindow(elapsedUs: elapsedUs, stats: &stats)
+    }
+
+    private mutating func closeWindow(elapsedUs: Int64, stats: inout SrtKeyframePacingStats) {
+        defer {
+            offeredBytes = 0
+            ackedBytes = 0
+            retriedBytes = 0
+        }
+        guard offeredBytes > 0 else {
+            return
+        }
+        let seconds = Double(elapsedUs) / 1_000_000
+        let offered = Double(8 * offeredBytes) / seconds
+        let acked = Double(8 * ackedBytes) / seconds
+        if offeredBps == 0 {
+            offeredBps = offered
+            ackedBps = acked
+        } else {
+            offeredBps += Self.smoothing * (offered - offeredBps)
+            ackedBps += Self.smoothing * (acked - ackedBps)
+        }
+        let retryShare = Double(retriedBytes) / Double(offeredBytes)
+        stats.offeredKbps = Int(offeredBps / 1000)
+        stats.ackedKbps = Int(ackedBps / 1000)
+        if ackedBps < Self.shortageShare * offeredBps || retryShare > Self.shortageRetryShare {
+            stats.shortWindows += 1
+            healthyStreak = 0
+            shortStreak += 1
+            if isOpen, shortStreak >= Self.closeWindows {
+                close(stats: &stats)
+            }
+        } else if ackedBps >= Self.sustainableShare * offeredBps, retryShare <= Self.healthyRetryShare {
+            stats.healthyWindows += 1
+            shortStreak = 0
+            healthyStreak += 1
+            if !isOpen, healthyStreak >= requiredOpenWindows {
+                isOpen = true
+                openStreak = 0
+                stats.gateOpenings += 1
+                stats.conditionalOpen = true
+            }
+        } else {
+            healthyStreak = 0
+            shortStreak = 0
+        }
+        if isOpen {
+            openStreak += 1
+            if openStreak >= Self.settledWindows {
+                flaps = 0
+            }
+        }
+    }
+
+    private mutating func close(stats: inout SrtKeyframePacingStats) {
+        guard isOpen else {
+            return
+        }
+        if openStreak < Self.flapWindows {
+            flaps += 1
+        }
+        isOpen = false
+        healthyStreak = 0
+        shortStreak = 0
+        stats.gateClosings += 1
+        stats.conditionalOpen = false
+    }
+}
+
 struct SrtKeyframePacer {
     static let minimumRateBps = 10_000_000.0
     static let offeredRateMultiplier = 1.5
@@ -797,6 +976,8 @@ struct SrtKeyframePacer {
     private var smoothTokens = 0.0
     private var adaptiveRateBps: Double?
     private var adaptiveHoldBudgetUs: Int64?
+    private var gate: SrtPacingGate?
+    private var conditionalHoldBudgetUs: Int64?
     private var retransmittedBytes = 0
     private var lastAdaptiveUpdate: ContinuousClock.Instant?
     private var tokens = burstBytes
@@ -816,8 +997,10 @@ struct SrtKeyframePacer {
          smoothDeadlines: Bool = false,
          holdBudgetMs: Int? = nil,
          deadlineDrain: Bool = false,
-         rateMultiplier: Double? = nil)
+         rateMultiplier: Double? = nil,
+         conditional: Bool = false)
     {
+        gate = conditional ? SrtPacingGate() : nil
         self.rateMultiplier = max(1, rateMultiplier ?? Self.offeredRateMultiplier)
         self.paceBursts = paceBursts
         self.latencyMs = latencyMs
@@ -832,7 +1015,8 @@ struct SrtKeyframePacer {
         stats.adaptive = adaptive
         stats.smooth = smoothDeadlines
         stats.drain = deadlineDrain
-        if adaptive || deadlineDrain {
+        stats.conditional = conditional
+        if adaptive || deadlineDrain || conditional {
             stats.holdBudgetMs = Int(holdBudgetUs / 1000)
         }
     }
@@ -849,7 +1033,28 @@ struct SrtKeyframePacer {
     }
 
     var currentHoldBudgetUs: Int64 {
-        adaptiveHoldBudgetUs ?? holdBudgetUs
+        min(adaptiveHoldBudgetUs ?? holdBudgetUs, conditionalHoldBudgetUs ?? holdBudgetUs)
+    }
+
+    var isGateOpen: Bool {
+        gate?.isOpen ?? true
+    }
+
+    mutating func acknowledged(bytes: Int) {
+        gate?.acknowledged(bytes: bytes)
+    }
+
+    mutating func evaluateGate(now: ContinuousClock.Instant, inFlightAgeUs: Int64?, rttUs: UInt32) {
+        guard var gate else {
+            return
+        }
+        gate.evaluate(now: now, inFlightAgeUs: inFlightAgeUs, rttUs: rttUs, latencyMs: latencyMs, stats: &stats)
+        self.gate = gate
+        conditionalHoldBudgetUs = SrtAdaptivePacing.holdBudgetUs(latencyMs: latencyMs,
+                                                                 pendingMs: (inFlightAgeUs ?? 0) / 1000,
+                                                                 rttMs: Double(rttUs) / 1000,
+                                                                 maximumUs: holdBudgetUs)
+        stats.holdBudgetMs = Int(currentHoldBudgetUs / 1000)
     }
 
     func smoothRateBps(headAgeUs: Int64) -> Double {
@@ -908,6 +1113,8 @@ struct SrtKeyframePacer {
 
     mutating func enqueued(bytes: Int, keyframe: Bool, now: ContinuousClock.Instant) {
         queuedBytes += bytes
+        gate?.offered(bytes: bytes)
+        let wasActive = isActive
         if keyframe {
             queuedKeyframes += 1
             if !isActive {
@@ -917,6 +1124,9 @@ struct SrtKeyframePacer {
         } else if paceBursts, !isActive, queuedBytes >= 64_000 {
             isActive = true
             stats.otherBursts += 1
+        }
+        if isActive, !wasActive, !isGateOpen {
+            stats.gatedBursts += 1
         }
         guard let offeredStart else {
             self.offeredStart = now
@@ -969,13 +1179,17 @@ struct SrtKeyframePacer {
 
     mutating func retransmitted(bytes: Int) {
         tokens = max(0, tokens - Double(bytes))
+        gate?.retried(bytes: bytes)
         if adaptive {
             retransmittedBytes += bytes
         }
     }
 
     mutating func mayRelease(bytes: Int, ageUs: Int64, sequenceNumber: UInt32, queued: Int) -> Bool {
-        guard isActive else {
+        guard isActive, isGateOpen else {
+            if isActive {
+                stats.bypassReleases += 1
+            }
             tokens = max(0, tokens - Double(bytes))
             return true
         }
@@ -1071,6 +1285,7 @@ class SrtSender: @unchecked Sendable {
     private var prioritySequenceNumbersToRetransmit: OrderedSet<UInt32> = []
     private(set) var keyframeRetryCount = 0
     private var keyframePacer: SrtKeyframePacer?
+    private let conditionalPacing: Bool
     var pacingStats: [String: Int] {
         (keyframePacer?.stats ?? SrtKeyframePacingStats()).dictionary
     }
@@ -1091,16 +1306,19 @@ class SrtSender: @unchecked Sendable {
          smoothDeadlines: Bool = false,
          pacingHoldBudgetMs: Int? = nil,
          pacingDeadlineDrain: Bool = false,
-         pacingRateMultiplier: Double? = nil)
+         pacingRateMultiplier: Double? = nil,
+         conditionalPacing: Bool = false)
     {
-        keyframePacer = keyframePacing
+        self.conditionalPacing = conditionalPacing
+        keyframePacer = keyframePacing || conditionalPacing
             ? SrtKeyframePacer(latencyMs: latency,
-                               paceBursts: paceBursts,
+                               paceBursts: paceBursts || conditionalPacing,
                                adaptive: adaptivePacing,
                                smoothDeadlines: smoothDeadlines,
                                holdBudgetMs: pacingHoldBudgetMs,
                                deadlineDrain: pacingDeadlineDrain,
-                               rateMultiplier: pacingRateMultiplier)
+                               rateMultiplier: pacingRateMultiplier,
+                               conditional: conditionalPacing)
             : nil
         self.secondChance = secondChance
         self.priorityRetries = priorityRetries
@@ -1446,6 +1664,11 @@ class SrtSender: @unchecked Sendable {
             return
         }
         latestOutputPacketsTime = now
+        if conditionalPacing {
+            keyframePacer?.evaluateGate(now: now,
+                                        inFlightAgeUs: packetsInFlight.first?.createdAt.duration(to: now).microseconds,
+                                        rttUs: rttUs)
+        }
         keyframePacer?.refill(now: now,
                               headAgeUs: packetsToSend.first?.createdAt.duration(to: now).microseconds)
         var numberOfPacketsToSend = numberOfPacketsToRetransmit() + packetsToSend.count
@@ -1799,11 +2022,18 @@ class SrtSender: @unchecked Sendable {
             sn: $0.sequenceNumber,
             ackSn: lastAcknowledgedPacketSequenceNumber
         ) }) {
+            if conditionalPacing {
+                keyframePacer?.acknowledged(bytes: packetsInFlight.prefix(lastAcknowledgedPacketIndex)
+                    .reduce(0) { $0 + $1.data.count })
+            }
             for index in 0 ..< lastAcknowledgedPacketIndex {
                 packetsInFlightBySequenceNumber.removeValue(forKey: packetsInFlight[index].sequenceNumber)
             }
             packetsInFlight.removeFirst(lastAcknowledgedPacketIndex)
         } else {
+            if conditionalPacing {
+                keyframePacer?.acknowledged(bytes: packetsInFlight.reduce(0) { $0 + $1.data.count })
+            }
             packetsInFlightBySequenceNumber.removeAll(keepingCapacity: true)
             packetsInFlight.removeAll(keepingCapacity: true)
         }

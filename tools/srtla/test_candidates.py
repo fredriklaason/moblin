@@ -4,13 +4,53 @@ import unittest
 from pathlib import Path
 
 from candidates import arguments, interaction, plan, validation
-from field_cases import SETUP_LOSSES, combined_cases, field_cases, rate_cases, write_profiles
+from field_cases import SETUP_LOSSES, combined_cases, field_cases, rate_cases, safeguard_cases, write_profiles
 from radio import read_trace
 from reconnect import receiver_returns
-from score_candidates import collect, score
+from score_candidates import collect, guard_history, score
 
 
 class CandidateTests(unittest.TestCase):
+    def test_guard_history_includes_disconnected_attempt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "stream.log").write_text("Fight guard revoked tick=0\nFight guard revoked tick=14\n")
+            attempts = [dict(folder=".", status="disconnected"),
+                        dict(status="drained", controller_stats=dict(guardApplied=1, guardRevokedTick=0))]
+            self.assertEqual(guard_history(folder, attempts), (2, 14))
+
+    def test_safeguard_seed_can_be_held_constant_across_latency(self):
+        cases = list(safeguard_cases("pacing", seed=2201))
+        self.assertEqual({case[2] for case in cases}, {2201})
+        self.assertEqual({case[3] for case in cases}, {1000, 2000, 3000})
+
+    def test_walk_compares_three_policies_with_each_bitrate_controller(self):
+        cases = list(safeguard_cases("pacing", seed=2201, adaptive_walk=True))
+        self.assertEqual(len(set(cases)), 18)
+        for case in cases:
+            args = arguments("pacing", case, Path("root"), Path("test.mkv"), Path("bin"))
+            self.assertTrue(args[args.index("--trace") + 1].endswith("walk-carriers.csv"))
+            self.assertEqual(args[args.index("--abr") + 1], "fight" if case[-1].startswith("fight") else "fixed")
+            self.assertEqual("--pace-bursts" in args, case[-1].endswith(("paced", "conditional")))
+            self.assertEqual("--conditional-pacing" in args, case[-1].endswith("conditional"))
+
+    def test_safeguards_keep_the_ceiling_and_path_matched(self):
+        for suite, combined, count in (("rtt", False, 54), ("pacing", False, 27), ("rtt", True, 36)):
+            cases = list(safeguard_cases(suite, combined))
+            self.assertEqual(len(set(cases)), count)
+            routes = {}
+            for case in cases:
+                args = arguments(suite, case, Path("root"), Path("test.mkv"), Path("bin"))
+                self.assertEqual(args[args.index("--video-kbps") + 1], "10000")
+                route = args[args.index("--trace") + 1]
+                self.assertEqual(routes.setdefault(case[:-1], route), route)
+                arm = case[-1]
+                self.assertEqual("--expire-group" in args, combined)
+                self.assertEqual("--conditional-pacing" in args, arm.endswith("conditional"))
+                self.assertEqual("--pace-bursts" in args, arm.endswith(("conditional", "paced")))
+                self.assertEqual(args[args.index("--abr") + 1],
+                                 arm.removesuffix("-conditional").removesuffix("-paced") if suite == "rtt" else "fixed")
+
     def test_matched_arms_share_receiver_trace_and_reference(self):
         for suite, count in (("handshake", 48), ("group", 36), ("rtt", 45), ("pacing", 72)):
             for design, expected in ((plan, count), (validation, 12)):
